@@ -55,11 +55,26 @@ class APIValidator:
         print("\n1️⃣  Checking JWT Token...")
 
         creds = self.config.get('credentials', {})
+        jwt_tokens = creds.get('jwt_tokens')
+
+        if isinstance(jwt_tokens, dict) and jwt_tokens:
+            for mailbox, token in jwt_tokens.items():
+                self._check_jwt_token_expiry(token, mailbox)
+            return
+
         if 'jwt_token' not in creds:
             self.warnings.append("No JWT token in config (may not be needed)")
             return
 
-        token = creds['jwt_token']
+        self._check_jwt_token_expiry(creds['jwt_token'])
+
+    def _check_jwt_token_expiry(self, token, mailbox=None):
+        """Decode a single JWT token and record its expiry status.
+
+        When mailbox is given, every recorded message and printed line is
+        prefixed with it (e.g. "✅ [user@example.com] JWT token valid...").
+        """
+        prefix = f"[{mailbox}] " if mailbox else ""
 
         try:
             # Decode without verification to read claims
@@ -73,30 +88,41 @@ class APIValidator:
                 exp_time = datetime.fromtimestamp(exp)
                 now = datetime.now()
 
-                print(f"   Issued at: {datetime.fromtimestamp(iat) if iat else 'Unknown'}")
-                print(f"   Expires at: {exp_time}")
-                print(f"   Current time: {now}")
+                print(f"   {prefix}Issued at: {datetime.fromtimestamp(iat) if iat else 'Unknown'}")
+                print(f"   {prefix}Expires at: {exp_time}")
+                print(f"   {prefix}Current time: {now}")
 
                 if now.timestamp() > exp:
                     self.issues.append(
-                        f"❌ JWT token EXPIRED at {exp_time} "
+                        f"❌ {prefix}JWT token EXPIRED at {exp_time} "
                         f"({(now.timestamp() - exp) / 3600:.1f} hours ago)"
                     )
                 else:
                     time_left_min = (exp_time - now).total_seconds() / 60
                     if time_left_min < 5:
                         self.warnings.append(
-                            f"⚠️ JWT token expires in {time_left_min:.1f} minutes - "
+                            f"⚠️ {prefix}JWT token expires in {time_left_min:.1f} minutes - "
                             "may expire during test"
                         )
                     else:
                         self.successes.append(
-                            f"✅ JWT token valid for {time_left_min:.0f} minutes"
+                            f"✅ {prefix}JWT token valid for {time_left_min:.0f} minutes"
                         )
         except ImportError:
-            self.warnings.append("⚠️ PyJWT not installed - cannot validate token expiry")
+            self.warnings.append(f"⚠️ {prefix}PyJWT not installed - cannot validate token expiry")
         except Exception as e:
-            self.warnings.append(f"⚠️ Could not decode JWT token: {e}")
+            self.warnings.append(f"⚠️ {prefix}Could not decode JWT token: {e}")
+
+    def _representative_jwt_token(self, creds):
+        """Pick one token to use for live HTTP checks (auth + endpoint sampling).
+
+        Prefers the first mailbox (alphabetically) in a non-empty jwt_tokens
+        pool; falls back to the legacy singular jwt_token.
+        """
+        jwt_tokens = creds.get('jwt_tokens')
+        if isinstance(jwt_tokens, dict) and jwt_tokens:
+            return jwt_tokens[sorted(jwt_tokens)[0]]
+        return creds.get('jwt_token')
 
     def check_base_url(self):
         """Check if base URL is reachable."""
@@ -139,8 +165,11 @@ class APIValidator:
         # Build auth headers
         headers = {'Content-Type': 'application/json'}
 
-        if 'jwt_token' in creds:
-            headers['Authorization'] = f"Bearer {creds['jwt_token']}"
+        jwt_tokens = creds.get('jwt_tokens')
+        has_jwt_pool = isinstance(jwt_tokens, dict) and jwt_tokens
+
+        if has_jwt_pool or 'jwt_token' in creds:
+            headers['Authorization'] = f"Bearer {self._representative_jwt_token(creds)}"
             auth_type = "JWT"
         elif 'api_key' in creds:
             key_header = creds.get('header_name', 'X-API-Key')
@@ -206,8 +235,10 @@ class APIValidator:
 
         # Build auth headers
         headers = {'Content-Type': 'application/json'}
-        if 'jwt_token' in creds:
-            headers['Authorization'] = f"Bearer {creds['jwt_token']}"
+        jwt_tokens = creds.get('jwt_tokens')
+        has_jwt_pool = isinstance(jwt_tokens, dict) and jwt_tokens
+        if has_jwt_pool or 'jwt_token' in creds:
+            headers['Authorization'] = f"Bearer {self._representative_jwt_token(creds)}"
 
         failed_count = 0
 
