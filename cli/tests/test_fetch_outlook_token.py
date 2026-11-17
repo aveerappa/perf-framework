@@ -389,3 +389,61 @@ def test_main_returns_13_for_exception_type_outside_old_narrow_tuple(tmp_path, m
 
     monkeypatch.setattr(fot, "fetch_session_value_via_browser", _raise)
     assert fot.main([str(cfg)]) == 13
+
+
+def test_list_account_mailboxes_returns_sorted_keys(tmp_path):
+    from fetch_outlook_token import list_account_mailboxes
+    f = tmp_path / "creds.json"
+    f.write_text(json.dumps({"b@x.com": {"password": "1"}, "a@x.com": {"password": "2"}}))
+    assert list_account_mailboxes(f) == ["a@x.com", "b@x.com"]
+
+
+def test_list_account_mailboxes_raises_value_error_for_non_dict_json(tmp_path):
+    from fetch_outlook_token import list_account_mailboxes
+    f = tmp_path / "creds.json"
+    f.write_text("[1, 2, 3]")
+    with pytest.raises(ValueError):
+        list_account_mailboxes(f)
+
+
+def test_update_config_jwt_tokens_writes_map_and_preserves_other_fields(tmp_path):
+    from fetch_outlook_token import update_config_jwt_tokens
+    cfg_path = tmp_path / "cfg.json"
+    original = {
+        "service_name": "bcas-add-in",
+        "credentials": {"jwt_token": "old-single-token"},
+        "load_profile": {"users": 100, "duration": 300},
+    }
+    cfg_path.write_text(json.dumps(original))
+
+    update_config_jwt_tokens(cfg_path, {"a@x.com": "tok-a", "b@x.com": "tok-b"})
+
+    updated = json.loads(cfg_path.read_text())
+    assert updated["credentials"]["jwt_tokens"] == {"a@x.com": "tok-a", "b@x.com": "tok-b"}
+    assert "jwt_token" not in updated["credentials"]
+    assert updated["service_name"] == "bcas-add-in"
+    assert updated["load_profile"] == {"users": 100, "duration": 300}
+
+
+def test_update_config_jwt_tokens_creates_credentials_block_if_absent(tmp_path):
+    from fetch_outlook_token import update_config_jwt_tokens
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps({"service_name": "x"}))
+    update_config_jwt_tokens(cfg_path, {"a@x.com": "tok-a"})
+    assert json.loads(cfg_path.read_text())["credentials"]["jwt_tokens"] == {"a@x.com": "tok-a"}
+
+
+def test_update_config_jwt_tokens_raises_when_config_is_not_dict(tmp_path):
+    from fetch_outlook_token import update_config_jwt_tokens
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text("null")
+    with pytest.raises(TypeError):
+        update_config_jwt_tokens(cfg_path, {"a@x.com": "tok-a"})
+
+
+def test_update_config_jwt_tokens_raises_when_credentials_is_not_dict(tmp_path):
+    from fetch_outlook_token import update_config_jwt_tokens
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps({"credentials": "legacy-string"}))
+    with pytest.raises(TypeError):
+        update_config_jwt_tokens(cfg_path, {"a@x.com": "tok-a"})

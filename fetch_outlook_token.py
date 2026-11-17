@@ -185,6 +185,30 @@ def load_password(creds_path: Path, mailbox: str) -> str:
     return entry["password"]
 
 
+def list_account_mailboxes(creds_path: Path) -> list[str]:
+    """
+    List all mailbox accounts in a credentials file.
+
+    Reads JSON from creds_path and returns its top-level keys sorted alphabetically.
+
+    Args:
+        creds_path: Path to the credentials JSON file
+
+    Returns:
+        A list of mailbox identifiers (top-level keys) sorted alphabetically
+
+    Raises:
+        ValueError: If the parsed JSON is not a dict, naming creds_path in the message
+    """
+    with open(creds_path, "r") as f:
+        data = json.load(f)
+
+    if not isinstance(data, dict):
+        raise ValueError(f"Credentials file {creds_path} must contain a JSON object (dict), got {type(data).__name__}")
+
+    return sorted(data.keys())
+
+
 def extract_jwt_from_session_value(raw_value: str) -> str:
     """
     Parse a bcas_auth_session localStorage value and extract the JWT token.
@@ -289,6 +313,53 @@ def update_config_jwt_token(config_path: Path, new_token: str) -> None:
 
     # Set the JWT token
     config["credentials"]["jwt_token"] = new_token
+
+    # Write back with indent=2 and trailing newline
+    with open(config_path, "w") as f:
+        json.dump(config, f, indent=2)
+        f.write("\n")
+
+
+def update_config_jwt_tokens(config_path: Path, tokens: dict[str, str]) -> None:
+    """
+    Update the JWT tokens map in a config file.
+
+    Loads the JSON at config_path, sets config["credentials"]["jwt_tokens"] = tokens
+    (creating the credentials block if absent), removes config["credentials"]["jwt_token"]
+    if present, and writes it back with json.dump with indent=2 and a trailing newline.
+    All other keys remain unchanged.
+
+    Args:
+        config_path: Path to the config JSON file
+        tokens: Dictionary mapping mailbox identifiers to JWT tokens
+
+    Returns:
+        None
+
+    Raises:
+        TypeError: If the loaded JSON is not a dict, or if credentials block
+                  exists but is not a dict
+    """
+    # Load the config
+    with open(config_path, "r") as f:
+        config = json.load(f)
+
+    # Validate that config is a dict
+    if not isinstance(config, dict):
+        raise TypeError(f"Config file must contain a JSON object (dict), got {type(config).__name__}")
+
+    # Ensure credentials block exists, or validate it's a dict if present
+    if "credentials" not in config:
+        config["credentials"] = {}
+    elif not isinstance(config["credentials"], dict):
+        raise TypeError(f"Config 'credentials' must be a dict, got {type(config['credentials']).__name__}")
+
+    # Set the JWT tokens map
+    config["credentials"]["jwt_tokens"] = tokens
+
+    # Remove the singular jwt_token if present
+    if "jwt_token" in config["credentials"]:
+        del config["credentials"]["jwt_token"]
 
     # Write back with indent=2 and trailing newline
     with open(config_path, "w") as f:
