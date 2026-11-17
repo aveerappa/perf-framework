@@ -229,9 +229,13 @@ def read_token_source(config: dict) -> dict:
         The token_source block (dict)
 
     Raises:
+        TypeError: If config is not a dict
         KeyError: If token_source is not found in config. The error message
                  includes the service_name from the config (or "config" if absent).
     """
+    if not isinstance(config, dict):
+        raise TypeError(f"config must be a dict, got {type(config).__name__}")
+
     if "token_source" not in config:
         service_name = config.get("service_name", "config")
         raise KeyError(f"token_source not found in {service_name}")
@@ -253,14 +257,24 @@ def update_config_jwt_token(config_path: Path, new_token: str) -> None:
 
     Returns:
         None
+
+    Raises:
+        TypeError: If the loaded JSON is not a dict, or if credentials block
+                  exists but is not a dict
     """
     # Load the config
     with open(config_path, "r") as f:
         config = json.load(f)
 
-    # Ensure credentials block exists
+    # Validate that config is a dict
+    if not isinstance(config, dict):
+        raise TypeError(f"Config file must contain a JSON object (dict), got {type(config).__name__}")
+
+    # Ensure credentials block exists, or validate it's a dict if present
     if "credentials" not in config:
         config["credentials"] = {}
+    elif not isinstance(config["credentials"], dict):
+        raise TypeError(f"Config 'credentials' must be a dict, got {type(config['credentials']).__name__}")
 
     # Set the JWT token
     config["credentials"]["jwt_token"] = new_token

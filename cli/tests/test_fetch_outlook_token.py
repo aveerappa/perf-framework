@@ -203,3 +203,77 @@ def test_read_token_source_raises_when_missing():
     from fetch_outlook_token import read_token_source
     with pytest.raises(KeyError):
         read_token_source({"service_name": "x"})
+
+
+def test_update_config_jwt_token_raises_when_config_is_not_dict_null(tmp_path):
+    from fetch_outlook_token import update_config_jwt_token
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text("null")
+    with pytest.raises(TypeError) as exc:
+        update_config_jwt_token(cfg_path, "new-token")
+    assert "dict" in str(exc.value).lower()
+
+
+def test_update_config_jwt_token_raises_when_config_is_not_dict_number(tmp_path):
+    from fetch_outlook_token import update_config_jwt_token
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text("42")
+    with pytest.raises(TypeError) as exc:
+        update_config_jwt_token(cfg_path, "new-token")
+    assert "dict" in str(exc.value).lower()
+
+
+def test_update_config_jwt_token_raises_when_config_is_not_dict_string(tmp_path):
+    from fetch_outlook_token import update_config_jwt_token
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text('"string"')
+    with pytest.raises(TypeError) as exc:
+        update_config_jwt_token(cfg_path, "new-token")
+    assert "dict" in str(exc.value).lower()
+
+
+def test_update_config_jwt_token_raises_when_config_is_not_dict_array(tmp_path):
+    from fetch_outlook_token import update_config_jwt_token
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text("[1, 2, 3]")
+    with pytest.raises(TypeError) as exc:
+        update_config_jwt_token(cfg_path, "new-token")
+    assert "dict" in str(exc.value).lower()
+
+
+def test_update_config_jwt_token_raises_when_credentials_is_not_dict(tmp_path):
+    from fetch_outlook_token import update_config_jwt_token
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps({"service_name": "x", "credentials": "legacy-string"}))
+    with pytest.raises(TypeError) as exc:
+        update_config_jwt_token(cfg_path, "new-token")
+    assert "dict" in str(exc.value).lower()
+    assert "credentials" in str(exc.value).lower()
+
+
+def test_read_token_source_raises_when_config_is_not_dict_null():
+    from fetch_outlook_token import read_token_source
+    with pytest.raises(TypeError) as exc:
+        read_token_source(None)
+    assert "dict" in str(exc.value).lower()
+
+
+def test_read_token_source_raises_when_config_is_not_dict_number():
+    from fetch_outlook_token import read_token_source
+    with pytest.raises(TypeError) as exc:
+        read_token_source(42)
+    assert "dict" in str(exc.value).lower()
+
+
+def test_read_token_source_raises_when_config_is_not_dict_string():
+    from fetch_outlook_token import read_token_source
+    with pytest.raises(TypeError) as exc:
+        read_token_source("config")
+    assert "dict" in str(exc.value).lower()
+
+
+def test_read_token_source_raises_when_config_is_not_dict_array():
+    from fetch_outlook_token import read_token_source
+    with pytest.raises(TypeError) as exc:
+        read_token_source([1, 2, 3])
+    assert "dict" in str(exc.value).lower()
