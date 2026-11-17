@@ -22,7 +22,8 @@ def _shim(bin_dir, name, body):
 
 
 def env_for(tmp_path, *, pgrep_rc=0, ifconfig_mode="ok", kubectl_rc=0,
-            kubectl_out="pod-a 1/1 Running 0 1h", kubectl_err="", sso_rc=0, python_rc=0):
+            kubectl_out="pod-a 1/1 Running 0 1h", kubectl_err="", sso_rc=0, python_rc=0,
+            token_fetch_rc=0):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "shim.log"
@@ -31,9 +32,12 @@ def env_for(tmp_path, *, pgrep_rc=0, ifconfig_mode="ok", kubectl_rc=0,
     _shim(bin_dir, "ifconfig", f"printf '%b' {json.dumps(IFCONFIG[ifconfig_mode])}\n")
     _shim(bin_dir, "kubectl",
           f"printf '%s\\n' {json.dumps(kubectl_out)}; printf '%s\\n' {json.dumps(kubectl_err)} >&2; exit {kubectl_rc}\n")
-    _shim(bin_dir, "python", f"exit {python_rc}\n")
+    _shim(bin_dir, "python",
+          f'if [[ "$*" == *fetch_outlook_token.py* ]]; then exit {token_fetch_rc}; else exit {python_rc}; fi\n')
     aws_env = tmp_path / "aws-env.sh"
-    aws_env.write_text(f"aws-qa-login() {{ echo 'fake aws-qa-login'; return {sso_rc}; }}\n")
+    aws_env.write_text(
+        "aws-qa-login() { echo 'fake aws-qa-login'; echo 'fake aws-qa-login' >> \"$SHIM_LOG\"; "
+        f"return {sso_rc}; }}\n")
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                SHIM_LOG=str(log), AWS_ENV_FILE=str(aws_env))
     return env, log
@@ -94,6 +98,29 @@ def test_vpn_ok_reports_interface(tmp_path):
     env, _ = env_for(tmp_path)
     r = run_preflight(write_config(tmp_path), env)
     assert "utun3" in r.stdout and "10.55.100.238" in r.stdout
+
+
+def test_jwt_fetch_failure_exits_13_and_skips_aws_sso(tmp_path):
+    env, log = env_for(tmp_path, token_fetch_rc=13)
+    r = run_preflight(write_config(tmp_path), env)
+    assert r.returncode == 13
+    assert "fetch_outlook_token.py" in log.read_text()
+    assert "fake aws-qa-login" not in log.read_text()
+
+
+def test_jwt_fetch_runs_after_vpn_and_before_aws_sso(tmp_path):
+    env, log = env_for(tmp_path)
+    r = run_preflight(write_config(tmp_path), env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    log_text = log.read_text()
+    assert log_text.index("fetch_outlook_token.py") < log_text.index("fake aws-qa-login")
+
+
+def test_jwt_fetch_passes_config_path(tmp_path):
+    env, log = env_for(tmp_path)
+    cfg = write_config(tmp_path)
+    run_preflight(cfg, env)
+    assert f"fetch_outlook_token.py {cfg}" in log.read_text()
 
 
 def test_sso_failure_exits_11_and_skips_kubectl(tmp_path):

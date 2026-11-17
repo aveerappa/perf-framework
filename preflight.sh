@@ -2,7 +2,7 @@
 
 # Pre-flight environment checks for performance tests
 # Usage: ./preflight.sh <config.json>
-# Exit codes: 0 all pass, 2 usage, 10 VPN, 11 AWS SSO, 12 kubectl, else validate_config.py's code
+# Exit codes: 0 all pass, 2 usage, 10 VPN, 13 JWT fetch, 11 AWS SSO, 12 kubectl, else validate_config.py's code
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="$1"
@@ -50,9 +50,20 @@ check_vpn() {
     return 1
 }
 
+check_jwt_fetch() {
+    local config_file="$1"
+    echo ""
+    echo "2️⃣  Fetching/validating JWT token..."
+    if ! python "$SCRIPT_DIR/fetch_outlook_token.py" "$config_file"; then
+        echo "   ❌ Failed to fetch/validate JWT token"
+        return 1
+    fi
+    return 0
+}
+
 check_aws_sso() {
     echo ""
-    echo "2️⃣  Checking AWS QA SSO session..."
+    echo "3️⃣  Checking AWS QA SSO session..."
     if [ ! -f "$AWS_ENV_FILE" ]; then
         echo "   ❌ aws-env.sh not found: $AWS_ENV_FILE"
         return 1
@@ -69,7 +80,7 @@ check_aws_sso() {
 check_kubectl() {
     local ns="$1" output rc count
     echo ""
-    echo "3️⃣  Checking kubectl access to namespace $ns..."
+    echo "4️⃣  Checking kubectl access to namespace $ns..."
     output=$(kubectl get pods -n "$ns" --no-headers --request-timeout=15s 2>&1)
     rc=$?
     count=$(printf '%s\n' "$output" | grep -c .)
@@ -83,11 +94,12 @@ check_kubectl() {
 }
 
 check_vpn || exit 10
+check_jwt_fetch "$CONFIG_FILE" || exit 13
 check_aws_sso || exit 11
 check_kubectl "$NAMESPACE" || exit 12
 
 echo ""
-echo "4️⃣  Validating configuration..."
+echo "5️⃣  Validating configuration..."
 python "$SCRIPT_DIR/validate_config.py" "$CONFIG_FILE"
 rc=$?
 if [ "$rc" -ne 0 ]; then
