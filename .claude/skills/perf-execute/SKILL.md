@@ -116,6 +116,7 @@ Run with a plain (NOT background) Bash call and `timeout: 180000` — `aws-qa-lo
 | 10 | Barracuda VPN not connected | Tell user to connect Barracuda VPN Client; stop |
 | 11 | AWS QA SSO login failed or cancelled | Tell user to run `aws-qa-login` manually; stop |
 | 12 | kubectl cannot list pods in the namespace | Show output; stop |
+| 13 | `fetch_outlook_token.py` / token fetch failed | Show output; stop |
 | other | `validate_config.py` failed (expired JWT, 401s, bad endpoints) | Show output; stop |
 
 Never start the test on a non-zero exit.
@@ -207,13 +208,15 @@ done
 | 10 | Barracuda VPN not connected | Tell user to connect Barracuda VPN Client; stop |
 | 11 | AWS QA SSO login failed or cancelled | Tell user to run `aws-qa-login` manually; stop |
 | 12 | kubectl cannot list pods in the namespace | Show output; stop |
+| 13 | `fetch_outlook_token.py` / token fetch failed | Show output; stop |
 | other | `validate_config.py` failed | Show output; stop |
 
 **What gets checked, in order (each is a precondition for the next):**
 1. **Barracuda VPN** — client process running AND a `utun` interface holding a `10.x` address
 2. **AWS QA SSO** — runs the user's `aws-qa-login` zsh function (sourced from the aws-env.sh file found via `AWS_ENV_FILE` env var or standard locations); opens a browser login only if the session is expired, then refreshes kubeconfig for `bcas-qa-ue2-default-cluster`
 3. **kubectl pod access** — `kubectl get pods -n <namespace>` must list ≥1 pod (namespace = `service_name` with `_`→`-`)
-4. **Configuration** — existing `validate_config.py`:
+4. **Token fetch (if configured)** — if `token_source` block exists, runs `fetch_outlook_token.py` to retrieve a fresh JWT token from Outlook; exits with code 13 on failure
+5. **Configuration** — existing `validate_config.py`:
    - ✅ JWT token not expired (>5 min remaining)
    - ✅ Base URL reachable (health check)
    - ✅ Authentication working (no 401s)

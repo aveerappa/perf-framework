@@ -42,6 +42,51 @@ The report includes:
 
 ## Prerequisites
 
+### Outlook Credentials Setup (Dynamic JWT Token Fetch)
+
+The framework can automatically fetch fresh JWT tokens from Outlook instead of requiring manual token updates.
+
+**Setup:**
+
+1. Install the Playwright browser automation library:
+   ```bash
+   pip install -r cli/requirements.txt
+   playwright install chromium
+   ```
+
+2. Create credentials file at `~/.config/perf-framework/outlook-creds.json` (or set `OUTLOOK_CREDS_FILE` to a custom path):
+   ```json
+   {
+     "administrator@missloane.onmicrosoft.com": {
+       "password": "your-password-here"
+     }
+   }
+   ```
+
+   The file format is a dictionary of mailbox addresses to password objects. Store sensitive credentials securely — this file should never be committed to version control.
+
+3. Configure your project with the token source:
+   ```json
+   {
+     "token_source": {
+       "mailbox": "administrator@missloane.onmicrosoft.com",
+       "outlook_url": "https://outlook.cloud.microsoft/mail/",
+       "addin_name": "Barracuda Archiver"
+     }
+   }
+   ```
+
+**How it works:**
+- When running pre-flight validation (`./preflight.sh`), the framework checks for a `token_source` block
+- If present, it launches a headless browser to log in and fetch the fresh token automatically
+- The token is injected into `credentials.jwt_token` before validation proceeds
+- If this step fails, the pre-flight exits with code 13 and shows the error — fix the credentials and try again
+
+**Benefits:**
+- No more manual JWT token updates
+- Tokens always fresh for the current test run
+- Password stored locally in `outlook-creds.json` (gitignored)
+
 ### AWS SSO Setup
 
 For EKS cluster access, configure AWS SSO:
