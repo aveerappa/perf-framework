@@ -4,9 +4,12 @@ JWT token expiry helpers for Outlook token refresh automation.
 
 import base64
 import json
+import re
 import time
 from pathlib import Path
 from typing import Optional
+
+from playwright.sync_api import sync_playwright
 
 
 DEFAULT_BUFFER_SECONDS = 120
@@ -283,3 +286,145 @@ def update_config_jwt_token(config_path: Path, new_token: str) -> None:
     with open(config_path, "w") as f:
         json.dump(config, f, indent=2)
         f.write("\n")
+
+
+DEBUG_SCREENSHOT_PATH = "/tmp/perf-framework-token-fetch-debug.png"
+
+
+def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: str, addin_name: str) -> str:
+    """
+    Headlessly log into Outlook on the web and read the add-in's session value.
+
+    Drives a real Chromium browser via Playwright: navigates to outlook_url,
+    logs in with mailbox/password, dismisses the "Stay signed in?" prompt if
+    present, opens the first message, opens "More apps", clicks addin_name,
+    then polls that pane's frames (up to ~20s) for a localStorage key starting
+    with "bcas_auth_session" and returns its raw string value.
+
+    Never prints or logs the password.
+
+    Args:
+        mailbox: The Outlook mailbox/email address to log in as
+        password: The account password (never logged)
+        outlook_url: URL of the Outlook web mail client to navigate to
+        addin_name: Display name of the add-in to open (e.g. "Barracuda Archiver")
+
+    Returns:
+        The raw string value of the bcas_auth_session:<mailbox> localStorage key
+
+    Raises:
+        RuntimeError: If any step of the login/add-in flow fails (login,
+            missing button/text, or the key never appearing), naming the step
+            that failed. A screenshot is saved to DEBUG_SCREENSHOT_PATH before
+            raising.
+    """
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(headless=True)
+        except Exception as e:
+            raise RuntimeError(f"launching headless browser: {e}") from e
+
+        try:
+            context = browser.new_context()
+            page = context.new_page()
+        except Exception as e:
+            try:
+                browser.close()
+            except Exception:
+                pass
+            raise RuntimeError(f"creating browser context: {e}") from e
+
+        def fail(step: str, cause: Optional[BaseException] = None) -> None:
+            try:
+                page.screenshot(path=DEBUG_SCREENSHOT_PATH, full_page=True)
+            except Exception:
+                pass
+            try:
+                browser.close()
+            except Exception:
+                pass
+            if cause is not None:
+                raise RuntimeError(f"{step}: {cause}") from cause
+            raise RuntimeError(step)
+
+        try:
+            page.goto(outlook_url, wait_until="domcontentloaded")
+        except Exception as e:
+            fail(f"navigating to {outlook_url}", e)
+
+        try:
+            page.get_by_placeholder(re.compile("email|phone", re.I)).fill(mailbox)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(2000)
+        except Exception as e:
+            fail("entering username", e)
+
+        try:
+            pw_field = page.locator("input[type='password']")
+            pw_field.wait_for(timeout=15000)
+            pw_field.fill(password)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(3000)
+        except Exception as e:
+            fail("entering password", e)
+
+        # The "Stay signed in?" prompt is optional; its absence is not a failure.
+        try:
+            no_btn = page.get_by_role("button", name=re.compile("No", re.I))
+            no_btn.wait_for(timeout=8000)
+            no_btn.click()
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+
+        # Give the inbox time to render before looking for a message.
+        page.wait_for_timeout(5000)
+
+        try:
+            msg = page.locator("[role='option']").first
+            msg.wait_for(timeout=20000)
+            msg.click()
+            page.wait_for_timeout(2000)
+        except Exception as e:
+            fail("clicking first message", e)
+
+        try:
+            more_apps = page.get_by_role("button", name=re.compile("more apps", re.I)).first
+            more_apps.wait_for(timeout=15000)
+            more_apps.click()
+            page.wait_for_timeout(2000)
+        except Exception as e:
+            fail("clicking 'More apps'", e)
+
+        try:
+            addin = page.get_by_text(re.compile(re.escape(addin_name), re.I)).first
+            addin.wait_for(timeout=15000)
+            addin.click()
+            page.wait_for_timeout(5000)
+        except Exception as e:
+            fail(f"clicking add-in '{addin_name}'", e)
+
+        try:
+            found = None
+            for _ in range(20):
+                for frame in page.frames:
+                    try:
+                        keys = frame.evaluate(
+                            "Object.keys(window.localStorage).filter(k => k.startsWith('bcas_auth_session'))"
+                        )
+                    except Exception:
+                        continue
+                    if keys:
+                        found = frame.evaluate("k => window.localStorage.getItem(k)", keys[0])
+                        break
+                if found is not None:
+                    break
+                time.sleep(1)
+        except Exception as e:
+            fail("polling frames for bcas_auth_session localStorage key", e)
+
+        if found is None:
+            fail("polling frames for bcas_auth_session localStorage key (key not found after ~20s)")
+
+        browser.close()
+        return found
