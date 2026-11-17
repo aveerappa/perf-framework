@@ -172,3 +172,40 @@ def load_password(creds_path: Path, mailbox: str) -> str:
         raise KeyError(f"Mailbox '{mailbox}' not found in {creds_path}")
 
     return data[mailbox]["password"]
+
+
+def extract_jwt_from_session_value(raw_value: str) -> str:
+    """
+    Parse a bcas_auth_session localStorage value and extract the JWT token.
+
+    The raw_value is expected to be a JSON string with a "token" key containing
+    the JWT token string.
+
+    Args:
+        raw_value: JSON string from localStorage with format {"token": "...", ...}
+
+    Returns:
+        The JWT token string from parsed["token"]
+
+    Raises:
+        ValueError: If raw_value is not valid JSON, has no "token" key,
+                   or if "token" is not a non-empty string. The error message
+                   includes the first 60 characters of raw_value (never the full value).
+    """
+    try:
+        parsed = json.loads(raw_value)
+    except json.JSONDecodeError as e:
+        prefix = raw_value[:60]
+        raise ValueError(f"localStorage value is not valid JSON: {prefix}") from e
+
+    if "token" not in parsed:
+        prefix = raw_value[:60]
+        raise ValueError(f"localStorage value has no 'token' key: {prefix}")
+
+    token = parsed["token"]
+
+    if not isinstance(token, str) or not token:
+        prefix = raw_value[:60]
+        raise ValueError(f"'token' field must be a non-empty string: {prefix}")
+
+    return token

@@ -15,6 +15,7 @@ from fetch_outlook_token import (
     resolve_creds_file,
     CREDS_FILE_ENV,
     load_password,
+    extract_jwt_from_session_value,
 )
 
 
@@ -125,3 +126,23 @@ def test_load_password_raises_clear_error_for_unknown_mailbox(tmp_path):
     with pytest.raises(KeyError) as exc:
         load_password(f, "nobody@b.com")
     assert "nobody@b.com" in str(exc.value)
+
+
+def test_extract_jwt_from_session_value_happy_path():
+    raw = '{"token": "eyJhbGciOi...", "expiresIn": 1800}'
+    assert extract_jwt_from_session_value(raw) == "eyJhbGciOi..."
+
+
+def test_extract_jwt_from_session_value_raises_on_non_json():
+    with pytest.raises(ValueError):
+        extract_jwt_from_session_value("not json at all")
+
+
+def test_extract_jwt_from_session_value_raises_when_token_key_missing():
+    with pytest.raises(ValueError):
+        extract_jwt_from_session_value('{"other": "stuff"}')
+
+
+def test_extract_jwt_from_session_value_raises_when_token_not_a_string():
+    with pytest.raises(ValueError):
+        extract_jwt_from_session_value('{"token": 12345}')
