@@ -17,6 +17,7 @@ from fetch_outlook_token import (
     load_password,
     extract_jwt_from_session_value,
 )
+import fetch_outlook_token as fot
 
 
 def _make_jwt(exp):
@@ -293,28 +294,6 @@ def _write_config(tmp_path, jwt_token=None, duration=300, token_source=None):
     return p
 
 
-def test_main_skips_browser_when_token_still_valid(tmp_path, monkeypatch):
-    import fetch_outlook_token as fot
-    valid_token = _make_jwt(int(time.time()) + 10_000)
-    cfg = _write_config(tmp_path, jwt_token=valid_token, duration=300)
-    called = []
-    monkeypatch.setattr(fot, "fetch_session_value_via_browser", lambda *a, **k: called.append(1))
-    assert fot.main([str(cfg)]) == 0
-    assert called == []
-
-
-def test_main_fetches_and_writes_when_token_missing(tmp_path, monkeypatch):
-    import fetch_outlook_token as fot
-    cfg = _write_config(tmp_path, jwt_token=None)
-    new_jwt = _make_jwt(int(time.time()) + 10_000)
-    monkeypatch.setattr(fot, "fetch_session_value_via_browser",
-                         lambda *a, **k: json.dumps({"token": new_jwt}))
-    monkeypatch.setattr(fot, "load_password", lambda *a, **k: "irrelevant")
-    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
-    assert fot.main([str(cfg)]) == 0
-    assert json.loads(cfg.read_text())["credentials"]["jwt_token"] == new_jwt
-
-
 def test_main_returns_13_when_creds_file_missing(tmp_path, monkeypatch):
     import fetch_outlook_token as fot
     cfg = _write_config(tmp_path, jwt_token=None)
@@ -328,6 +307,7 @@ def test_main_returns_13_when_mailbox_missing_from_creds(tmp_path, monkeypatch):
     import fetch_outlook_token as fot
     cfg = _write_config(tmp_path, jwt_token=None)
     monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: ["a@b.com"])
     def _raise(creds_path, mailbox):
         raise KeyError(mailbox)
     monkeypatch.setattr(fot, "load_password", _raise)
@@ -338,6 +318,7 @@ def test_main_returns_13_when_session_value_is_malformed(tmp_path, monkeypatch):
     import fetch_outlook_token as fot
     cfg = _write_config(tmp_path, jwt_token=None)
     monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: ["a@b.com"])
     monkeypatch.setattr(fot, "load_password", lambda *a, **k: "irrelevant")
     monkeypatch.setattr(fot, "fetch_session_value_via_browser", lambda *a, **k: "not json")
     assert fot.main([str(cfg)]) == 13
@@ -351,8 +332,9 @@ def test_main_treats_undecodable_existing_token_as_invalid(tmp_path, monkeypatch
                          lambda *a, **k: json.dumps({"token": new_jwt}))
     monkeypatch.setattr(fot, "load_password", lambda *a, **k: "irrelevant")
     monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: ["a@b.com"])
     assert fot.main([str(cfg)]) == 0
-    assert json.loads(cfg.read_text())["credentials"]["jwt_token"] == new_jwt
+    assert json.loads(cfg.read_text())["credentials"]["jwt_tokens"]["a@b.com"] == new_jwt
 
 
 def test_main_skips_entirely_when_no_token_source_configured(tmp_path, monkeypatch):
@@ -382,6 +364,7 @@ def test_main_returns_13_for_exception_type_outside_old_narrow_tuple(tmp_path, m
     import fetch_outlook_token as fot
     cfg = _write_config(tmp_path, jwt_token=None)
     monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: ["a@b.com"])
     monkeypatch.setattr(fot, "load_password", lambda *a, **k: "irrelevant")
 
     def _raise(*a, **k):
@@ -447,3 +430,88 @@ def test_update_config_jwt_tokens_raises_when_credentials_is_not_dict(tmp_path):
     cfg_path.write_text(json.dumps({"credentials": "legacy-string"}))
     with pytest.raises(TypeError):
         update_config_jwt_tokens(cfg_path, {"a@x.com": "tok-a"})
+
+
+def _write_multi_config(tmp_path, duration=300, existing_tokens=None, token_source=None):
+    cfg = {
+        "service_name": "bcas-add-in",
+        "credentials": {"jwt_tokens": existing_tokens or {}},
+        "load_profile": {"duration": duration},
+        "token_source": token_source or {
+            "outlook_url": "https://x", "addin_name": "Barracuda Archiver"
+        },
+    }
+    p = tmp_path / "cfg.json"
+    p.write_text(json.dumps(cfg))
+    return p
+
+
+def test_main_fetches_only_accounts_needing_refresh(tmp_path, monkeypatch):
+    valid_token = _make_jwt(int(time.time()) + 10_000)
+    cfg = _write_multi_config(tmp_path, existing_tokens={"valid@x.com": valid_token})
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: ["valid@x.com", "stale@x.com"])
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "load_password", lambda creds_path, mailbox: "irrelevant")
+    fetched = []
+    def _fetch(mailbox, password, outlook_url, addin_name):
+        fetched.append(mailbox)
+        return json.dumps({"token": _make_jwt(int(time.time()) + 10_000)})
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser", _fetch)
+
+    assert fot.main([str(cfg)]) == 0
+    assert fetched == ["stale@x.com"]
+    updated = json.loads(cfg.read_text())["credentials"]["jwt_tokens"]
+    assert updated["valid@x.com"] == valid_token
+    assert "stale@x.com" in updated
+
+
+def test_main_best_effort_skips_failing_account_keeps_others(tmp_path, monkeypatch):
+    cfg = _write_multi_config(tmp_path, existing_tokens={})
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: ["good@x.com", "bad@x.com"])
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "load_password", lambda creds_path, mailbox: "irrelevant")
+    def _fetch(mailbox, password, outlook_url, addin_name):
+        if mailbox == "bad@x.com":
+            raise RuntimeError("login failed")
+        return json.dumps({"token": _make_jwt(int(time.time()) + 10_000)})
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser", _fetch)
+
+    assert fot.main([str(cfg)]) == 0
+    updated = json.loads(cfg.read_text())["credentials"]["jwt_tokens"]
+    assert "good@x.com" in updated
+    assert "bad@x.com" not in updated
+
+
+def test_main_returns_13_when_every_account_fails(tmp_path, monkeypatch):
+    cfg = _write_multi_config(tmp_path, existing_tokens={})
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: ["bad1@x.com", "bad2@x.com"])
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "load_password", lambda creds_path, mailbox: "irrelevant")
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser",
+                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("login failed")))
+
+    assert fot.main([str(cfg)]) == 13
+
+
+def test_main_returns_13_when_no_accounts_in_creds_file(tmp_path, monkeypatch):
+    cfg = _write_multi_config(tmp_path)
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: [])
+
+    assert fot.main([str(cfg)]) == 13
+
+
+def test_main_drops_account_removed_from_creds_file(tmp_path, monkeypatch):
+    stale_but_valid_token = _make_jwt(int(time.time()) + 10_000)
+    cfg = _write_multi_config(tmp_path, existing_tokens={"departed@x.com": stale_but_valid_token})
+    # departed@x.com no longer appears in the creds file's account list
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: ["current@x.com"])
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "load_password", lambda creds_path, mailbox: "irrelevant")
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser",
+                         lambda *a, **k: json.dumps({"token": _make_jwt(int(time.time()) + 10_000)}))
+
+    assert fot.main([str(cfg)]) == 0
+    updated = json.loads(cfg.read_text())["credentials"]["jwt_tokens"]
+    assert "departed@x.com" not in updated
+    assert "current@x.com" in updated

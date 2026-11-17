@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import NoReturn, Optional
 
@@ -520,37 +521,42 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
 
 def main(argv: list[str]) -> int:
     """
-    CLI entry point: refresh the Outlook JWT token in a config file if needed.
+    CLI entry point: refresh Outlook JWT tokens for every account in the
+    credentials file, concurrently, on a best-effort basis.
 
     argv[0] is the path to the config file. Loads the config and, if it has
     no "token_source" block at all, prints a message and returns 0 without
     doing anything else — this script has nothing to do for projects that
     don't opt into automatic token fetching (e.g. API-key projects, or JWT
-    projects managing their token manually). This check happens before the
-    token-validity check and regardless of whether the current token happens
-    to be valid or expired.
+    projects managing their token manually).
 
-    Otherwise, reads load_profile.duration (default 0) and
-    credentials.jwt_token (default None). If the existing token is still
-    valid for at least duration + DEFAULT_BUFFER_SECONDS more seconds,
-    prints a message and returns 0 without touching the browser.
+    Otherwise, resolves the credentials file and lists every account
+    (mailbox) found in it. For each account, an existing token in
+    credentials.jwt_tokens is reused as-is if it is still valid for at least
+    load_profile.duration (default 0) + DEFAULT_BUFFER_SECONDS more seconds;
+    otherwise the account is queued for a fresh fetch. All queued accounts
+    are fetched concurrently (one browser login per account). Each account's
+    fetch failure is caught individually and reported as a warning naming
+    the mailbox — it does not prevent other accounts from being fetched or
+    written.
 
-    Otherwise, reads the token_source block, resolves the credentials file,
-    loads the account password, logs into Outlook headlessly to fetch the
-    add-in's session value, extracts the JWT from it, writes it back into
-    the config file, prints a confirmation, and returns 0.
+    The merged map of reused + freshly-fetched tokens is written back into
+    the config file (accounts no longer present in the credentials file are
+    dropped). This step only fails outright (returns 13) if the credentials
+    file has no accounts at all, or if every single account's token ends up
+    unusable (nothing to write).
 
     Args:
         argv: Command-line arguments; argv[0] must be the config file path.
 
     Returns:
-        0 on success (no token_source configured, token already valid, or
-        successfully refreshed).
-        13 if loading the config, resolving credentials, fetching the
-        session, or parsing/writing the fetched token fails for any reason
-        (including a malformed config file, a malformed token_source block,
-        a non-numeric duration, filesystem errors, or a Playwright
-        driver-startup failure); the error is printed to stderr.
+        0 on success (no token_source configured, or at least one account
+        has a usable JWT token after this run).
+        13 if loading the config, resolving credentials, finding accounts,
+        or ending up with zero usable tokens fails for any reason (including
+        a malformed config file, a malformed token_source block, a
+        non-numeric duration, filesystem errors, or every account's fetch
+        failing); the error is printed to stderr.
     """
     config_path = Path(argv[0])
 
@@ -562,26 +568,55 @@ def main(argv: list[str]) -> int:
             print(f"No token_source configured in {config_path}; skipping automatic token fetch.")
             return 0
 
-        duration = config.get("load_profile", {}).get("duration", 0)
-        jwt_token = config.get("credentials", {}).get("jwt_token")
-
-        if token_is_valid(jwt_token, duration + DEFAULT_BUFFER_SECONDS):
-            print(f"Existing JWT token in {config_path} is still valid; skipping refresh.")
-            return 0
-
         token_source = read_token_source(config)
-        mailbox = token_source["mailbox"]
         outlook_url = token_source["outlook_url"]
         addin_name = token_source["addin_name"]
 
         creds_path = resolve_creds_file(os.environ)
-        password = load_password(creds_path, mailbox)
+        mailboxes = list_account_mailboxes(creds_path)
+        if not mailboxes:
+            raise ValueError(f"No accounts found in credentials file: {creds_path}")
 
-        raw_value = fetch_session_value_via_browser(mailbox, password, outlook_url, addin_name)
-        new_token = extract_jwt_from_session_value(raw_value)
+        duration = config.get("load_profile", {}).get("duration", 0)
+        existing_tokens = config.get("credentials", {}).get("jwt_tokens", {})
+        required_seconds = duration + DEFAULT_BUFFER_SECONDS
 
-        update_config_jwt_token(config_path, new_token)
-        print(f"Refreshed JWT token and wrote it to {config_path}.")
+        tokens: dict[str, str] = {}
+        to_fetch: list[str] = []
+        for mailbox in mailboxes:
+            existing_token = existing_tokens.get(mailbox)
+            if token_is_valid(existing_token, required_seconds):
+                tokens[mailbox] = existing_token
+            else:
+                to_fetch.append(mailbox)
+
+        def fetch_one(mailbox: str) -> str:
+            password = load_password(creds_path, mailbox)
+            raw_value = fetch_session_value_via_browser(mailbox, password, outlook_url, addin_name)
+            return extract_jwt_from_session_value(raw_value)
+
+        failed_mailboxes: list[str] = []
+        if to_fetch:
+            with ThreadPoolExecutor(max_workers=len(to_fetch) or 1) as executor:
+                future_to_mailbox = {executor.submit(fetch_one, mailbox): mailbox for mailbox in to_fetch}
+                for future in as_completed(future_to_mailbox):
+                    mailbox = future_to_mailbox[future]
+                    try:
+                        tokens[mailbox] = future.result()
+                    except Exception as e:
+                        failed_mailboxes.append(mailbox)
+                        print(f"Warning: failed to fetch JWT token for '{mailbox}': {e}", file=sys.stderr)
+
+        if not tokens:
+            raise RuntimeError("No accounts have a usable JWT token")
+
+        update_config_jwt_tokens(config_path, tokens)
+        reused = len(mailboxes) - len(to_fetch)
+        refreshed = len(to_fetch) - len(failed_mailboxes)
+        print(
+            f"Updated JWT tokens in {config_path}: "
+            f"{reused} reused, {refreshed} refreshed, {len(failed_mailboxes)} failed."
+        )
         return 0
     except Exception as e:
         print(f"Failed to refresh Outlook JWT token: {e}", file=sys.stderr)
