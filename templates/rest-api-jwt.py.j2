@@ -1,5 +1,11 @@
 from locust import HttpUser, task
+import itertools
 import json
+import threading
+
+JWT_TOKENS = {{ jwt_tokens }}
+_token_cycle = itertools.cycle(JWT_TOKENS)
+_token_lock = threading.Lock()
 
 
 class APIUser(HttpUser):
@@ -7,13 +13,15 @@ class APIUser(HttpUser):
 
     def on_start(self):
         """Set up authentication headers."""
+        with _token_lock:
+            token = next(_token_cycle)
         self.headers = {
-            "Authorization": "Bearer {{ jwt_token }}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json"
         }
         {% if graph_token %}
         self.graph_headers = {
-            "Authorization": "Bearer {{ jwt_token }}",
+            "Authorization": f"Bearer {token}",
             "x-ms-graph-token": "{{ graph_token }}",
             "Content-Type": "application/json"
         }

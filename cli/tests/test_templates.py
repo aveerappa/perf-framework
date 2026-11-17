@@ -8,7 +8,10 @@ def test_rest_api_jwt_template():
 
     context = {
         "base_url": "https://api.example.com",
-        "jwt_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
+        "jwt_tokens": [
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9-second-token",
+        ],
         "endpoints": [
             {
                 "name": "create_order",
@@ -34,7 +37,10 @@ def test_rest_api_jwt_template():
     # Verify key components present
     assert "from locust import HttpUser, task" in code
     assert 'host = "https://api.example.com"' in code
-    assert '"Authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."' in code
+    assert "import itertools" in code
+    assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..." in code
+    assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9-second-token" in code
+    assert "_token_cycle" in code
     assert 'self.client.post' in code
     assert '"/api/v1/orders"' in code
     assert 'self.client.get' in code
