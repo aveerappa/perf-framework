@@ -113,6 +113,11 @@ Create `config.json` (or use `projects/bcas-add-in-config.json`):
   "credentials": {
     "jwt_token": "eyJhbGc..."
   },
+  "token_source": {
+    "mailbox": "user@example.com",
+    "outlook_url": "https://outlook.cloud.microsoft/mail/",
+    "addin_name": "Your Add-in Name"
+  },
   "endpoints": [
     {
       "method": "GET",
@@ -267,8 +272,16 @@ Pods must have label: `app.kubernetes.io/name=<service-name>`
 ### JWT Token Expired
 ```
 ❌ JWT token expired (expires in -5 minutes)
-Fix: Update credentials.jwt_token in config.json
 ```
+
+**If your project uses automatic token fetch** (has `token_source` configured):
+- The preflight step fetches a fresh token automatically; this should not happen
+- Check the credentials file at `~/.config/perf-framework/outlook-creds.json` exists and contains the right mailbox/password
+- If the automatic fetch is failing, the preflight exits with code 13 — see that message for the specific error
+- See "Outlook Credentials Setup" section above for configuration details
+
+**If your project does NOT use automatic token fetch** (no `token_source` block):
+- Update `credentials.jwt_token` in your config.json with a fresh token from your identity provider
 
 ### kubectl Access Failed
 ```
