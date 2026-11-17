@@ -87,6 +87,7 @@ Thumbs.db
 
 # Claude/Superpowers
 .superpowers/
+.claude/settings.local.json
 
 # Generated reports (keep templates, ignore generated)
 **/PERFORMANCE_REPORT.md
