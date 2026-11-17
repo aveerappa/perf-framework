@@ -259,6 +259,10 @@ See `projects/` directory:
 
 MIT
 
+## Author
+
+aveerappa@barracuda.com
+
 ## Created
 
 2026-11-14
