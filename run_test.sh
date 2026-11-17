@@ -113,9 +113,10 @@ for i, ep in enumerate(config['endpoints']):
         ep_data['payload'] = json.dumps(ep['payload'])
     endpoints_data.append(ep_data)
 
+jwt_tokens_list = list(config['credentials']['jwt_tokens'].values()) if config['credentials'].get('jwt_tokens') else [config['credentials'].get('jwt_token', '')]
 locustfile = template.render(
     base_url=config['base_url'],
-    jwt_token=config['credentials']['jwt_token'],
+    jwt_tokens=jwt_tokens_list,
     graph_token=config['credentials'].get('graph_token', ''),
     endpoints=endpoints_data
 )
