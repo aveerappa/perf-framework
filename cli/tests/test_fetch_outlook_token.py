@@ -326,7 +326,7 @@ def test_main_returns_13_when_session_value_is_malformed(tmp_path, monkeypatch):
 
 def test_main_treats_undecodable_existing_token_as_invalid(tmp_path, monkeypatch):
     import fetch_outlook_token as fot
-    cfg = _write_config(tmp_path, jwt_token="garbage")
+    cfg = _write_multi_config(tmp_path, existing_tokens={"a@b.com": "garbage"})
     new_jwt = _make_jwt(int(time.time()) + 10_000)
     monkeypatch.setattr(fot, "fetch_session_value_via_browser",
                          lambda *a, **k: json.dumps({"token": new_jwt}))
