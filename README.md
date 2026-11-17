@@ -85,7 +85,7 @@ The framework can automatically fetch fresh JWT tokens from Outlook instead of r
 **Benefits:**
 - No more manual JWT token updates
 - Tokens always fresh for the current test run
-- Password stored locally in `outlook-creds.json` (gitignored)
+- Password stored locally in `outlook-creds.json`, outside the repo
 
 ### AWS SSO Setup
 

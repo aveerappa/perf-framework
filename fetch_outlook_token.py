@@ -168,7 +168,9 @@ def load_password(creds_path: Path, mailbox: str) -> str:
         The password for the mailbox
 
     Raises:
-        KeyError: If the mailbox is not found in the credentials file
+        KeyError: If the mailbox is not found in the credentials file, or if
+                 its entry exists but has no "password" key. Both messages
+                 name the mailbox and the credentials file path.
     """
     with open(creds_path, "r") as f:
         data = json.load(f)
@@ -176,7 +178,11 @@ def load_password(creds_path: Path, mailbox: str) -> str:
     if mailbox not in data:
         raise KeyError(f"Mailbox '{mailbox}' not found in {creds_path}")
 
-    return data[mailbox]["password"]
+    entry = data[mailbox]
+    if "password" not in entry:
+        raise KeyError(f"No 'password' key for mailbox '{mailbox}' in {creds_path}")
+
+    return entry["password"]
 
 
 def extract_jwt_from_session_value(raw_value: str) -> str:
@@ -445,11 +451,18 @@ def main(argv: list[str]) -> int:
     """
     CLI entry point: refresh the Outlook JWT token in a config file if needed.
 
-    argv[0] is the path to the config file. Loads the config and reads
-    load_profile.duration (default 0) and credentials.jwt_token (default
-    None). If the existing token is still valid for at least
-    duration + DEFAULT_BUFFER_SECONDS more seconds, prints a message and
-    returns 0 without touching the browser.
+    argv[0] is the path to the config file. Loads the config and, if it has
+    no "token_source" block at all, prints a message and returns 0 without
+    doing anything else — this script has nothing to do for projects that
+    don't opt into automatic token fetching (e.g. API-key projects, or JWT
+    projects managing their token manually). This check happens before the
+    token-validity check and regardless of whether the current token happens
+    to be valid or expired.
+
+    Otherwise, reads load_profile.duration (default 0) and
+    credentials.jwt_token (default None). If the existing token is still
+    valid for at least duration + DEFAULT_BUFFER_SECONDS more seconds,
+    prints a message and returns 0 without touching the browser.
 
     Otherwise, reads the token_source block, resolves the credentials file,
     loads the account password, logs into Outlook headlessly to fetch the
@@ -460,24 +473,31 @@ def main(argv: list[str]) -> int:
         argv: Command-line arguments; argv[0] must be the config file path.
 
     Returns:
-        0 on success (token already valid, or successfully refreshed).
-        13 if resolving credentials, fetching the session, or parsing the
-        fetched token fails (FileNotFoundError, KeyError, RuntimeError, or
-        ValueError); the error is printed to stderr.
+        0 on success (no token_source configured, token already valid, or
+        successfully refreshed).
+        13 if loading the config, resolving credentials, fetching the
+        session, or parsing/writing the fetched token fails for any reason
+        (including a malformed config file, a malformed token_source block,
+        a non-numeric duration, filesystem errors, or a Playwright
+        driver-startup failure); the error is printed to stderr.
     """
     config_path = Path(argv[0])
 
-    with open(config_path, "r") as f:
-        config = json.load(f)
-
-    duration = config.get("load_profile", {}).get("duration", 0)
-    jwt_token = config.get("credentials", {}).get("jwt_token")
-
-    if token_is_valid(jwt_token, duration + DEFAULT_BUFFER_SECONDS):
-        print(f"Existing JWT token in {config_path} is still valid; skipping refresh.")
-        return 0
-
     try:
+        with open(config_path, "r") as f:
+            config = json.load(f)
+
+        if "token_source" not in config:
+            print(f"No token_source configured in {config_path}; skipping automatic token fetch.")
+            return 0
+
+        duration = config.get("load_profile", {}).get("duration", 0)
+        jwt_token = config.get("credentials", {}).get("jwt_token")
+
+        if token_is_valid(jwt_token, duration + DEFAULT_BUFFER_SECONDS):
+            print(f"Existing JWT token in {config_path} is still valid; skipping refresh.")
+            return 0
+
         token_source = read_token_source(config)
         mailbox = token_source["mailbox"]
         outlook_url = token_source["outlook_url"]
@@ -492,7 +512,7 @@ def main(argv: list[str]) -> int:
         update_config_jwt_token(config_path, new_token)
         print(f"Refreshed JWT token and wrote it to {config_path}.")
         return 0
-    except (FileNotFoundError, KeyError, RuntimeError, ValueError) as e:
+    except Exception as e:
         print(f"Failed to refresh Outlook JWT token: {e}", file=sys.stderr)
         return 13
 

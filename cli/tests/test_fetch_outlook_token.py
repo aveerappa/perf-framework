@@ -353,3 +353,39 @@ def test_main_treats_undecodable_existing_token_as_invalid(tmp_path, monkeypatch
     monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
     assert fot.main([str(cfg)]) == 0
     assert json.loads(cfg.read_text())["credentials"]["jwt_token"] == new_jwt
+
+
+def test_main_skips_entirely_when_no_token_source_configured(tmp_path, monkeypatch):
+    # Projects without a token_source block (e.g. API-key auth, or a JWT
+    # project that hasn't opted into automatic fetching) must not be forced
+    # through this script's fetch path, regardless of current token validity.
+    import fetch_outlook_token as fot
+    cfg_dict = {
+        "service_name": "api-key-service",
+        "credentials": {"api_key": "irrelevant"},
+        "load_profile": {"duration": 300},
+    }
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps(cfg_dict))
+
+    called = []
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser", lambda *a, **k: called.append(1))
+    assert fot.main([str(cfg)]) == 0
+    assert called == []
+
+
+def test_main_returns_13_for_exception_type_outside_old_narrow_tuple(tmp_path, monkeypatch):
+    # Previously main() only caught (FileNotFoundError, KeyError, RuntimeError,
+    # ValueError). A bare TypeError (e.g. from a non-dict token_source, a
+    # non-numeric duration, or update_config_jwt_token) must also map to 13
+    # instead of propagating out of main().
+    import fetch_outlook_token as fot
+    cfg = _write_config(tmp_path, jwt_token=None)
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "load_password", lambda *a, **k: "irrelevant")
+
+    def _raise(*a, **k):
+        raise TypeError("boom")
+
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser", _raise)
+    assert fot.main([str(cfg)]) == 13
