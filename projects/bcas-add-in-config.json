@@ -3,11 +3,8 @@
   "service_type": "rest-api",
   "auth_type": "jwt",
   "base_url": "https://bcas-add-in.qa-ue2.bcas.cudaops.com",
-  "credentials": {
-    "jwt_token": ""
-  },
+  "credentials": {},
   "token_source": {
-    "mailbox": "administrator@missloane.onmicrosoft.com",
     "outlook_url": "https://outlook.cloud.microsoft/mail/",
     "addin_name": "Barracuda Archiver"
   },
