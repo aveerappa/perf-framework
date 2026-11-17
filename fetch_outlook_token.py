@@ -198,6 +198,10 @@ def extract_jwt_from_session_value(raw_value: str) -> str:
         prefix = raw_value[:60]
         raise ValueError(f"localStorage value is not valid JSON: {prefix}") from e
 
+    if not isinstance(parsed, dict):
+        prefix = raw_value[:60]
+        raise ValueError(f"localStorage value must be a JSON object, not a scalar: {prefix}")
+
     if "token" not in parsed:
         prefix = raw_value[:60]
         raise ValueError(f"localStorage value has no 'token' key: {prefix}")

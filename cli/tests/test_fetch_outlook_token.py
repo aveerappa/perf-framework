@@ -146,3 +146,23 @@ def test_extract_jwt_from_session_value_raises_when_token_key_missing():
 def test_extract_jwt_from_session_value_raises_when_token_not_a_string():
     with pytest.raises(ValueError):
         extract_jwt_from_session_value('{"token": 12345}')
+
+
+def test_extract_jwt_from_session_value_raises_when_json_is_number():
+    with pytest.raises(ValueError):
+        extract_jwt_from_session_value('42')
+
+
+def test_extract_jwt_from_session_value_raises_when_json_is_null():
+    with pytest.raises(ValueError):
+        extract_jwt_from_session_value('null')
+
+
+def test_extract_jwt_from_session_value_raises_when_json_is_boolean():
+    with pytest.raises(ValueError):
+        extract_jwt_from_session_value('true')
+
+
+def test_extract_jwt_from_session_value_raises_when_json_is_array():
+    with pytest.raises(ValueError):
+        extract_jwt_from_session_value('[1, 2, 3]')
