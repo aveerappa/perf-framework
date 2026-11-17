@@ -47,12 +47,25 @@ def decode_jwt_exp(token: str) -> int:
         # Parse the JSON payload
         payload = json.loads(payload_json)
 
-        # Extract and return the exp claim
+        # Validate that payload is a dict
+        if not isinstance(payload, dict):
+            raise ValueError("Token payload must be a JSON object (dict)")
+
+        # Extract and validate the exp claim
         if "exp" not in payload:
             raise ValueError("Token payload does not contain 'exp' claim")
 
-        return payload["exp"]
-    except (ValueError, json.JSONDecodeError, KeyError) as e:
+        exp = payload["exp"]
+
+        # Validate that exp is numeric
+        if not isinstance(exp, (int, float)):
+            raise ValueError(f"Token exp claim must be numeric, got {type(exp).__name__}")
+
+        return exp
+    except ValueError:
+        # Re-raise ValueError as-is; all other errors are caught and converted below
+        raise
+    except (json.JSONDecodeError, TypeError) as e:
         raise ValueError(f"Failed to decode JWT: {e}")
 
 
@@ -89,6 +102,6 @@ def token_is_valid(jwt_token: Optional[str], required_seconds: float, now: Optio
         # Check if there's enough time remaining
         time_remaining = exp - current_time
         return time_remaining > required_seconds
-    except ValueError:
-        # Any decode failure counts as invalid
+    except (ValueError, TypeError):
+        # Any decode failure or type error counts as invalid
         return False

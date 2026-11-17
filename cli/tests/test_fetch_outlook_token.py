@@ -32,6 +32,22 @@ def test_decode_jwt_exp_raises_when_exp_missing():
         decode_jwt_exp(f"header.{payload}.sig")
 
 
+def test_decode_jwt_exp_raises_for_non_dict_payload():
+    import base64, json
+    # Payload that decodes to a bare number (not a dict)
+    payload = base64.urlsafe_b64encode(json.dumps(42).encode()).rstrip(b"=").decode()
+    with pytest.raises(ValueError):
+        decode_jwt_exp(f"header.{payload}.sig")
+
+
+def test_decode_jwt_exp_raises_for_non_numeric_exp():
+    import base64, json
+    # Payload with exp as a string instead of number
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": "not-a-number"}).encode()).rstrip(b"=").decode()
+    with pytest.raises(ValueError):
+        decode_jwt_exp(f"header.{payload}.sig")
+
+
 def test_token_is_valid_true_when_plenty_of_time_left():
     now = 1_000_000
     token = _make_jwt(now + 1000)
@@ -54,3 +70,19 @@ def test_token_is_valid_false_for_empty_string():
 
 def test_token_is_valid_false_for_undecodable_token():
     assert token_is_valid("garbage", required_seconds=120) is False
+
+
+def test_token_is_valid_false_for_non_dict_payload_never_raises():
+    import base64, json
+    # Payload that decodes to a bare number (not a dict) - should not raise, return False
+    payload = base64.urlsafe_b64encode(json.dumps(42).encode()).rstrip(b"=").decode()
+    token = f"header.{payload}.sig"
+    assert token_is_valid(token, required_seconds=120) is False
+
+
+def test_token_is_valid_false_for_non_numeric_exp_never_raises():
+    import base64, json
+    # Payload with exp as a string instead of number - should not raise, return False
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": "not-a-number"}).encode()).rstrip(b"=").decode()
+    token = f"header.{payload}.sig"
+    assert token_is_valid(token, required_seconds=120) is False
