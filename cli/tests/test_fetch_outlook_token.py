@@ -277,3 +277,79 @@ def test_read_token_source_raises_when_config_is_not_dict_array():
     with pytest.raises(TypeError) as exc:
         read_token_source([1, 2, 3])
     assert "dict" in str(exc.value).lower()
+
+
+def _write_config(tmp_path, jwt_token=None, duration=300, token_source=None):
+    cfg = {
+        "service_name": "bcas-add-in",
+        "credentials": {"jwt_token": jwt_token} if jwt_token else {},
+        "load_profile": {"duration": duration},
+        "token_source": token_source or {
+            "mailbox": "a@b.com", "outlook_url": "https://x", "addin_name": "Barracuda Archiver"
+        },
+    }
+    p = tmp_path / "cfg.json"
+    p.write_text(json.dumps(cfg))
+    return p
+
+
+def test_main_skips_browser_when_token_still_valid(tmp_path, monkeypatch):
+    import fetch_outlook_token as fot
+    valid_token = _make_jwt(int(time.time()) + 10_000)
+    cfg = _write_config(tmp_path, jwt_token=valid_token, duration=300)
+    called = []
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser", lambda *a, **k: called.append(1))
+    assert fot.main([str(cfg)]) == 0
+    assert called == []
+
+
+def test_main_fetches_and_writes_when_token_missing(tmp_path, monkeypatch):
+    import fetch_outlook_token as fot
+    cfg = _write_config(tmp_path, jwt_token=None)
+    new_jwt = _make_jwt(int(time.time()) + 10_000)
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser",
+                         lambda *a, **k: json.dumps({"token": new_jwt}))
+    monkeypatch.setattr(fot, "load_password", lambda *a, **k: "irrelevant")
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    assert fot.main([str(cfg)]) == 0
+    assert json.loads(cfg.read_text())["credentials"]["jwt_token"] == new_jwt
+
+
+def test_main_returns_13_when_creds_file_missing(tmp_path, monkeypatch):
+    import fetch_outlook_token as fot
+    cfg = _write_config(tmp_path, jwt_token=None)
+    def _raise(env):
+        raise FileNotFoundError("no creds file found")
+    monkeypatch.setattr(fot, "resolve_creds_file", _raise)
+    assert fot.main([str(cfg)]) == 13
+
+
+def test_main_returns_13_when_mailbox_missing_from_creds(tmp_path, monkeypatch):
+    import fetch_outlook_token as fot
+    cfg = _write_config(tmp_path, jwt_token=None)
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    def _raise(creds_path, mailbox):
+        raise KeyError(mailbox)
+    monkeypatch.setattr(fot, "load_password", _raise)
+    assert fot.main([str(cfg)]) == 13
+
+
+def test_main_returns_13_when_session_value_is_malformed(tmp_path, monkeypatch):
+    import fetch_outlook_token as fot
+    cfg = _write_config(tmp_path, jwt_token=None)
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "load_password", lambda *a, **k: "irrelevant")
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser", lambda *a, **k: "not json")
+    assert fot.main([str(cfg)]) == 13
+
+
+def test_main_treats_undecodable_existing_token_as_invalid(tmp_path, monkeypatch):
+    import fetch_outlook_token as fot
+    cfg = _write_config(tmp_path, jwt_token="garbage")
+    new_jwt = _make_jwt(int(time.time()) + 10_000)
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser",
+                         lambda *a, **k: json.dumps({"token": new_jwt}))
+    monkeypatch.setattr(fot, "load_password", lambda *a, **k: "irrelevant")
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    assert fot.main([str(cfg)]) == 0
+    assert json.loads(cfg.read_text())["credentials"]["jwt_token"] == new_jwt

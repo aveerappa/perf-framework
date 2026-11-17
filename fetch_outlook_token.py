@@ -4,7 +4,9 @@ JWT token expiry helpers for Outlook token refresh automation.
 
 import base64
 import json
+import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import NoReturn, Optional
@@ -437,3 +439,63 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
         except Exception:
             pass
         return found
+
+
+def main(argv: list[str]) -> int:
+    """
+    CLI entry point: refresh the Outlook JWT token in a config file if needed.
+
+    argv[0] is the path to the config file. Loads the config and reads
+    load_profile.duration (default 0) and credentials.jwt_token (default
+    None). If the existing token is still valid for at least
+    duration + DEFAULT_BUFFER_SECONDS more seconds, prints a message and
+    returns 0 without touching the browser.
+
+    Otherwise, reads the token_source block, resolves the credentials file,
+    loads the account password, logs into Outlook headlessly to fetch the
+    add-in's session value, extracts the JWT from it, writes it back into
+    the config file, prints a confirmation, and returns 0.
+
+    Args:
+        argv: Command-line arguments; argv[0] must be the config file path.
+
+    Returns:
+        0 on success (token already valid, or successfully refreshed).
+        13 if resolving credentials, fetching the session, or parsing the
+        fetched token fails (FileNotFoundError, KeyError, RuntimeError, or
+        ValueError); the error is printed to stderr.
+    """
+    config_path = Path(argv[0])
+
+    with open(config_path, "r") as f:
+        config = json.load(f)
+
+    duration = config.get("load_profile", {}).get("duration", 0)
+    jwt_token = config.get("credentials", {}).get("jwt_token")
+
+    if token_is_valid(jwt_token, duration + DEFAULT_BUFFER_SECONDS):
+        print(f"Existing JWT token in {config_path} is still valid; skipping refresh.")
+        return 0
+
+    try:
+        token_source = read_token_source(config)
+        mailbox = token_source["mailbox"]
+        outlook_url = token_source["outlook_url"]
+        addin_name = token_source["addin_name"]
+
+        creds_path = resolve_creds_file(os.environ)
+        password = load_password(creds_path, mailbox)
+
+        raw_value = fetch_session_value_via_browser(mailbox, password, outlook_url, addin_name)
+        new_token = extract_jwt_from_session_value(raw_value)
+
+        update_config_jwt_token(config_path, new_token)
+        print(f"Refreshed JWT token and wrote it to {config_path}.")
+        return 0
+    except (FileNotFoundError, KeyError, RuntimeError, ValueError) as e:
+        print(f"Failed to refresh Outlook JWT token: {e}", file=sys.stderr)
+        return 13
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
