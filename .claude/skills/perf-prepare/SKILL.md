@@ -61,6 +61,8 @@ Ask: "Provide JWT token for authentication"
 Store: jwt_token in config
 ```
 
+> **Note:** This manual flow applies to projects that don't use automatic token fetching. A project configured with a `token_source` block instead gets `credentials.jwt_tokens` — a map with one entry per account listed in the Outlook credentials file — populated automatically by `fetch_outlook_token.py` during preflight; skip asking for a JWT token in that case. See the README's "Outlook Credentials Setup" section.
+
 **API Key Authentication:**
 ```
 Ask: "Provide API key"

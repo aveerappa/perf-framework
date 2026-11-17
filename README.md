@@ -59,17 +59,19 @@ The framework can automatically fetch fresh JWT tokens from Outlook instead of r
    {
      "administrator@missloane.onmicrosoft.com": {
        "password": "your-password-here"
+     },
+     "another.user@cybercuda.onmicrosoft.com": {
+       "password": "your-password-here"
      }
    }
    ```
 
-   The file format is a dictionary of mailbox addresses to password objects. Store sensitive credentials securely — this file should never be committed to version control.
+   The file format is a dictionary of mailbox addresses to password objects. **Every key in this file is an account that gets its own JWT token** — the account list comes entirely from this file, not from the project config. Store sensitive credentials securely — this file should never be committed to version control.
 
-3. Configure your project with the token source:
+3. Configure your project with the token source (`mailbox` is not needed — only `outlook_url` and `addin_name`):
    ```json
    {
      "token_source": {
-       "mailbox": "administrator@missloane.onmicrosoft.com",
        "outlook_url": "https://outlook.cloud.microsoft/mail/",
        "addin_name": "Barracuda Archiver"
      }
@@ -78,13 +80,15 @@ The framework can automatically fetch fresh JWT tokens from Outlook instead of r
 
 **How it works:**
 - When running pre-flight validation (`./preflight.sh`), the framework checks for a `token_source` block
-- If present, it launches a headless browser to log in and fetch the fresh token automatically
-- The token is injected into `credentials.jwt_token` before validation proceeds
-- If this step fails, the pre-flight exits with code 13 and shows the error — fix the credentials and try again
+- If present, it fetches tokens for **every account listed in the credentials file**, concurrently (one headless browser login per account)
+- This is best-effort: one account failing does not block the others
+- The resulting tokens are written into `credentials.jwt_tokens` (a map of mailbox → token), replacing the old singular `credentials.jwt_token`, before validation proceeds
+- The load test then spreads its simulated users across all the pool's tokens round-robin
+- The pre-flight only exits with code 13 if **every** account's fetch fails — fix the credentials and try again
 
 **Benefits:**
 - No more manual JWT token updates
-- Tokens always fresh for the current test run
+- Tokens always fresh for the current test run, for every account in the pool
 - Password stored locally in `outlook-creds.json`, outside the repo
 
 ### AWS SSO Setup
@@ -111,10 +115,11 @@ Create `config.json` (or use `projects/bcas-add-in-config.json`):
   "service_name": "my-api",
   "base_url": "https://api.example.com",
   "credentials": {
-    "jwt_token": "eyJhbGc..."
+    "jwt_tokens": {
+      "user@example.com": "eyJhbGc..."
+    }
   },
   "token_source": {
-    "mailbox": "user@example.com",
     "outlook_url": "https://outlook.cloud.microsoft/mail/",
     "addin_name": "Your Add-in Name"
   },
@@ -275,13 +280,14 @@ Pods must have label: `app.kubernetes.io/name=<service-name>`
 ```
 
 **If your project uses automatic token fetch** (has `token_source` configured):
-- The preflight step fetches a fresh token automatically; this should not happen
-- Check the credentials file at `~/.config/perf-framework/outlook-creds.json` exists and contains the right mailbox/password
-- If the automatic fetch is failing, the preflight exits with code 13 — see that message for the specific error
+- The preflight step fetches fresh tokens for every account in the credentials file automatically; this should not happen
+- Existing tokens in `credentials.jwt_tokens` are reused as-is if still valid long enough for the run; only expiring/missing ones are re-fetched
+- Check the credentials file at `~/.config/perf-framework/outlook-creds.json` exists and contains the right mailboxes/passwords
+- This is best-effort per account — the preflight only exits with code 13 if **every** account's fetch fails; see that message for the specific error(s)
 - See "Outlook Credentials Setup" section above for configuration details
 
 **If your project does NOT use automatic token fetch** (no `token_source` block):
-- Update `credentials.jwt_token` in your config.json with a fresh token from your identity provider
+- Update `credentials.jwt_tokens` (or the legacy singular `credentials.jwt_token`) in your config.json with a fresh token from your identity provider
 
 ### kubectl Access Failed
 ```

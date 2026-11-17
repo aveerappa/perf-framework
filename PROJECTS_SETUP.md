@@ -77,6 +77,8 @@ The test runner automatically:
 
 Create `projects/<service-name>-config.json`:
 
+> **Note:** The manual `credentials.jwt_token` field below applies to projects that manage their own token. A project with a `token_source` block configured instead gets `credentials.jwt_tokens` (a map, one entry per account in the Outlook credentials file) populated automatically by `fetch_outlook_token.py` during preflight — you don't fill that in by hand. See the README's "Outlook Credentials Setup" section for details.
+
 ```json
 {
   "service_name": "my-api",

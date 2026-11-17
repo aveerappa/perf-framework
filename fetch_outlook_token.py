@@ -368,7 +368,23 @@ def update_config_jwt_tokens(config_path: Path, tokens: dict[str, str]) -> None:
         f.write("\n")
 
 
-DEBUG_SCREENSHOT_PATH = "/tmp/perf-framework-token-fetch-debug.png"
+DEBUG_SCREENSHOT_PATH_TEMPLATE = "/tmp/perf-framework-token-fetch-debug-{mailbox}.png"
+
+
+def _sanitize_mailbox_for_filename(mailbox: str) -> str:
+    """
+    Sanitize a mailbox address for safe use in a filename.
+
+    Replaces every character that isn't alphanumeric, '.', '_', or '-'
+    (e.g. '@') with '_'.
+
+    Args:
+        mailbox: The mailbox/email address to sanitize
+
+    Returns:
+        A filename-safe version of the mailbox string
+    """
+    return re.sub(r"[^A-Za-z0-9._-]", "_", mailbox)
 
 
 def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: str, addin_name: str) -> str:
@@ -395,9 +411,14 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
     Raises:
         RuntimeError: If any step of the login/add-in flow fails (login,
             missing button/text, or the key never appearing), naming the step
-            that failed. A screenshot is saved to DEBUG_SCREENSHOT_PATH before
-            raising.
+            that failed. A screenshot is saved to a per-mailbox path derived
+            from DEBUG_SCREENSHOT_PATH_TEMPLATE before raising, so concurrent
+            failures across accounts don't overwrite each other.
     """
+    debug_screenshot_path = DEBUG_SCREENSHOT_PATH_TEMPLATE.format(
+        mailbox=_sanitize_mailbox_for_filename(mailbox)
+    )
+
     with sync_playwright() as p:
         try:
             browser = p.chromium.launch(headless=True)
@@ -416,7 +437,7 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
 
         def fail(step: str, cause: Optional[BaseException] = None) -> NoReturn:
             try:
-                page.screenshot(path=DEBUG_SCREENSHOT_PATH, full_page=True)
+                page.screenshot(path=debug_screenshot_path, full_page=True)
             except Exception:
                 pass
             try:

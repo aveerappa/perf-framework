@@ -215,7 +215,7 @@ done
 1. **Barracuda VPN** — client process running AND a `utun` interface holding a `10.x` address
 2. **AWS QA SSO** — runs the user's `aws-qa-login` zsh function (sourced from the aws-env.sh file found via `AWS_ENV_FILE` env var or standard locations); opens a browser login only if the session is expired, then refreshes kubeconfig for `bcas-qa-ue2-default-cluster`
 3. **kubectl pod access** — `kubectl get pods -n <namespace>` must list ≥1 pod (namespace = `service_name` with `_`→`-`)
-4. **Token fetch (if configured)** — if `token_source` block exists, runs `fetch_outlook_token.py` to retrieve a fresh JWT token from Outlook; exits with code 13 on failure
+4. **Token fetch (if configured)** — if `token_source` block exists, runs `fetch_outlook_token.py` to concurrently fetch JWT tokens for every account in the credentials file (best-effort — one account's failure doesn't block the others); exits with code 13 only if every account fails
 5. **Configuration** — existing `validate_config.py`:
    - ✅ JWT token not expired (>5 min remaining)
    - ✅ Base URL reachable (health check)
@@ -300,9 +300,13 @@ renderer = TemplateRenderer()
 template_path = f"templates/{service_type}-{auth_type}.py.j2"
 
 # Render with config variables
+# NOTE: the real rendering logic lives in run_test.sh — this mirrors it.
+# The template reads a `jwt_tokens` LIST (round-robined across simulated
+# users), not a singular `jwt_token` string. Falls back to the legacy
+# singular field only if no jwt_tokens map exists.
 locustfile_content = renderer.render(template_path, {
     'base_url': config['base_url'],
-    'jwt_token': config['credentials'].get('jwt_token'),
+    'jwt_tokens': list(config['credentials'].get('jwt_tokens', {}).values()) or [config['credentials'].get('jwt_token', '')],
     'api_key': config['credentials'].get('api_key'),
     'endpoints': config['endpoints']
 })
