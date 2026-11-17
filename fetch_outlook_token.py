@@ -213,3 +213,59 @@ def extract_jwt_from_session_value(raw_value: str) -> str:
         raise ValueError(f"'token' field must be a non-empty string: {prefix}")
 
     return token
+
+
+def read_token_source(config: dict) -> dict:
+    """
+    Read the token_source block from a config dict.
+
+    Returns config["token_source"]. Raises KeyError with a message naming the
+    config's service_name (or "config" if absent) if the key is missing.
+
+    Args:
+        config: Configuration dictionary with token_source key
+
+    Returns:
+        The token_source block (dict)
+
+    Raises:
+        KeyError: If token_source is not found in config. The error message
+                 includes the service_name from the config (or "config" if absent).
+    """
+    if "token_source" not in config:
+        service_name = config.get("service_name", "config")
+        raise KeyError(f"token_source not found in {service_name}")
+
+    return config["token_source"]
+
+
+def update_config_jwt_token(config_path: Path, new_token: str) -> None:
+    """
+    Update the JWT token in a config file.
+
+    Loads the JSON at config_path, sets config["credentials"]["jwt_token"] = new_token
+    (creating the credentials block if absent), and writes it back with json.dump
+    with indent=2 and a trailing newline. All other keys remain unchanged.
+
+    Args:
+        config_path: Path to the config JSON file
+        new_token: The new JWT token to write
+
+    Returns:
+        None
+    """
+    # Load the config
+    with open(config_path, "r") as f:
+        config = json.load(f)
+
+    # Ensure credentials block exists
+    if "credentials" not in config:
+        config["credentials"] = {}
+
+    # Set the JWT token
+    config["credentials"]["jwt_token"] = new_token
+
+    # Write back with indent=2 and trailing newline
+    with open(config_path, "w") as f:
+        json.dump(config, f, indent=2)
+        f.write("\n")

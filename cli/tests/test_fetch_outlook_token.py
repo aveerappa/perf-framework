@@ -166,3 +166,40 @@ def test_extract_jwt_from_session_value_raises_when_json_is_boolean():
 def test_extract_jwt_from_session_value_raises_when_json_is_array():
     with pytest.raises(ValueError):
         extract_jwt_from_session_value('[1, 2, 3]')
+
+
+def test_update_config_jwt_token_sets_token_and_preserves_other_fields(tmp_path):
+    from fetch_outlook_token import update_config_jwt_token
+    cfg_path = tmp_path / "cfg.json"
+    original = {
+        "service_name": "bcas-add-in",
+        "credentials": {"jwt_token": "old-token"},
+        "load_profile": {"users": 100, "duration": 300},
+    }
+    cfg_path.write_text(json.dumps(original))
+
+    update_config_jwt_token(cfg_path, "new-token")
+
+    updated = json.loads(cfg_path.read_text())
+    assert updated["credentials"]["jwt_token"] == "new-token"
+    assert updated["service_name"] == "bcas-add-in"
+    assert updated["load_profile"] == {"users": 100, "duration": 300}
+
+
+def test_update_config_jwt_token_creates_credentials_block_if_absent(tmp_path):
+    from fetch_outlook_token import update_config_jwt_token
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps({"service_name": "x"}))
+    update_config_jwt_token(cfg_path, "new-token")
+    assert json.loads(cfg_path.read_text())["credentials"]["jwt_token"] == "new-token"
+
+
+def test_read_token_source_returns_block():
+    from fetch_outlook_token import read_token_source
+    assert read_token_source({"token_source": {"mailbox": "a@b.com"}}) == {"mailbox": "a@b.com"}
+
+
+def test_read_token_source_raises_when_missing():
+    from fetch_outlook_token import read_token_source
+    with pytest.raises(KeyError):
+        read_token_source({"service_name": "x"})
