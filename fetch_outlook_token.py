@@ -5,6 +5,7 @@ JWT token expiry helpers for Outlook token refresh automation.
 import base64
 import json
 import time
+from pathlib import Path
 from typing import Optional
 
 
@@ -105,3 +106,69 @@ def token_is_valid(jwt_token: Optional[str], required_seconds: float, now: Optio
     except (ValueError, TypeError):
         # Any decode failure or type error counts as invalid
         return False
+
+
+CREDS_FILE_ENV = "OUTLOOK_CREDS_FILE"
+CREDS_FILE_CANDIDATES = [
+    Path("~/.config/perf-framework/outlook-creds.json"),
+    Path("~/.perf-framework/outlook-creds.json"),
+]
+
+
+def resolve_creds_file(env: dict) -> Path:
+    """
+    Resolve the path to the credentials file.
+
+    Returns the path from env[CREDS_FILE_ENV] if set, otherwise returns the first
+    existing file from CREDS_FILE_CANDIDATES (paths expanded with expanduser()).
+    Raises FileNotFoundError naming every path checked if none found.
+
+    Args:
+        env: Environment dictionary to check for CREDS_FILE_ENV key
+
+    Returns:
+        Path to the credentials file
+
+    Raises:
+        FileNotFoundError: If no credentials file is found
+    """
+    # Check if CREDS_FILE_ENV is set in the environment
+    if CREDS_FILE_ENV in env:
+        return Path(env[CREDS_FILE_ENV])
+
+    # Check candidate files
+    checked_paths = []
+    for candidate in CREDS_FILE_CANDIDATES:
+        expanded_path = candidate.expanduser()
+        checked_paths.append(expanded_path)
+        if expanded_path.exists():
+            return expanded_path
+
+    # None found, raise error with all paths checked
+    paths_str = ", ".join(str(p) for p in checked_paths)
+    raise FileNotFoundError(f"Credentials file not found. Checked: {paths_str}")
+
+
+def load_password(creds_path: Path, mailbox: str) -> str:
+    """
+    Load the password for a mailbox from a credentials file.
+
+    Reads JSON from creds_path and returns data[mailbox]["password"].
+
+    Args:
+        creds_path: Path to the credentials JSON file
+        mailbox: Mailbox identifier (email address)
+
+    Returns:
+        The password for the mailbox
+
+    Raises:
+        KeyError: If the mailbox is not found in the credentials file
+    """
+    with open(creds_path, "r") as f:
+        data = json.load(f)
+
+    if mailbox not in data:
+        raise KeyError(f"Mailbox '{mailbox}' not found in {creds_path}")
+
+    return data[mailbox]["password"]

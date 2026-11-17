@@ -1,3 +1,4 @@
+import json
 import sys
 import time
 from pathlib import Path
@@ -7,7 +8,14 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from fetch_outlook_token import decode_jwt_exp, token_is_valid, DEFAULT_BUFFER_SECONDS
+from fetch_outlook_token import (
+    decode_jwt_exp,
+    token_is_valid,
+    DEFAULT_BUFFER_SECONDS,
+    resolve_creds_file,
+    CREDS_FILE_ENV,
+    load_password,
+)
 
 
 def _make_jwt(exp):
@@ -86,3 +94,34 @@ def test_token_is_valid_false_for_non_numeric_exp_never_raises():
     payload = base64.urlsafe_b64encode(json.dumps({"exp": "not-a-number"}).encode()).rstrip(b"=").decode()
     token = f"header.{payload}.sig"
     assert token_is_valid(token, required_seconds=120) is False
+
+
+def test_resolve_creds_file_uses_env_var_when_set(tmp_path):
+    f = tmp_path / "creds.json"
+    f.write_text("{}")
+    assert resolve_creds_file({CREDS_FILE_ENV: str(f)}) == f
+
+
+def test_resolve_creds_file_raises_clear_error_when_nothing_found(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "fetch_outlook_token.CREDS_FILE_CANDIDATES",
+        [tmp_path / "a.json", tmp_path / "b.json"],
+    )
+    with pytest.raises(FileNotFoundError) as exc:
+        resolve_creds_file({})
+    assert str(tmp_path / "a.json") in str(exc.value)
+    assert str(tmp_path / "b.json") in str(exc.value)
+
+
+def test_load_password_returns_password_for_mailbox(tmp_path):
+    f = tmp_path / "creds.json"
+    f.write_text(json.dumps({"a@b.com": {"password": "secret123"}}))
+    assert load_password(f, "a@b.com") == "secret123"
+
+
+def test_load_password_raises_clear_error_for_unknown_mailbox(tmp_path):
+    f = tmp_path / "creds.json"
+    f.write_text(json.dumps({"a@b.com": {"password": "secret123"}}))
+    with pytest.raises(KeyError) as exc:
+        load_password(f, "nobody@b.com")
+    assert "nobody@b.com" in str(exc.value)
