@@ -7,7 +7,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Optional
+from typing import NoReturn, Optional
 
 from playwright.sync_api import sync_playwright
 
@@ -299,7 +299,7 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
     logs in with mailbox/password, dismisses the "Stay signed in?" prompt if
     present, opens the first message, opens "More apps", clicks addin_name,
     then polls that pane's frames (up to ~20s) for a localStorage key starting
-    with "bcas_auth_session" and returns its raw string value.
+    with "bcas_auth_session:<mailbox>" and returns its raw string value.
 
     Never prints or logs the password.
 
@@ -334,7 +334,7 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
                 pass
             raise RuntimeError(f"creating browser context: {e}") from e
 
-        def fail(step: str, cause: Optional[BaseException] = None) -> None:
+        def fail(step: str, cause: Optional[BaseException] = None) -> NoReturn:
             try:
                 page.screenshot(path=DEBUG_SCREENSHOT_PATH, full_page=True)
             except Exception:
@@ -375,10 +375,13 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
             no_btn.click()
         except Exception:
             pass
-        page.wait_for_timeout(3000)
 
-        # Give the inbox time to render before looking for a message.
-        page.wait_for_timeout(5000)
+        try:
+            page.wait_for_timeout(3000)
+            # Give the inbox time to render before looking for a message.
+            page.wait_for_timeout(5000)
+        except Exception as e:
+            fail("waiting for inbox to load", e)
 
         try:
             msg = page.locator("[role='option']").first
@@ -404,13 +407,16 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
         except Exception as e:
             fail(f"clicking add-in '{addin_name}'", e)
 
+        session_key_prefix = f"bcas_auth_session:{mailbox}"
+
         try:
             found = None
             for _ in range(20):
                 for frame in page.frames:
                     try:
                         keys = frame.evaluate(
-                            "Object.keys(window.localStorage).filter(k => k.startsWith('bcas_auth_session'))"
+                            "(prefix) => Object.keys(window.localStorage).filter(k => k.startsWith(prefix))",
+                            session_key_prefix,
                         )
                     except Exception:
                         continue
@@ -421,10 +427,13 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
                     break
                 time.sleep(1)
         except Exception as e:
-            fail("polling frames for bcas_auth_session localStorage key", e)
+            fail(f"polling frames for '{session_key_prefix}' localStorage key", e)
 
         if found is None:
-            fail("polling frames for bcas_auth_session localStorage key (key not found after ~20s)")
+            fail(f"polling frames for '{session_key_prefix}' localStorage key (key not found after ~20s)")
 
-        browser.close()
+        try:
+            browser.close()
+        except Exception:
+            pass
         return found
