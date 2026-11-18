@@ -29,7 +29,7 @@ Generate Locust test files from templates and execute load tests with real-time 
 1. **List Available Projects** from `projects/` directory
 2. **Show project details** (service name, base URL)
 3. **Ask user to select** which project to run
-4. **Ask for the full load profile** (users, spawn_rate, duration, target_rps, account count) — ALWAYS, every run
+4. **Ask the test type** (Steady / Stress / Spike), **then that type's load profile plus account count** — ALWAYS, every run
 5. **Write the answers into the config** and run `./preflight.sh` in the FOREGROUND
 6. **DO NOT run all projects** - only run the selected one
 
@@ -68,7 +68,7 @@ jq -r '.load_profile.test_type // "steady"' projects/<config>.json
 
 | Header | Question | Options |
 |--------|----------|---------|
-| `Test type` | Which load pattern? | `Steady (current)` / `Stress` / `Spike` |
+| `Test type` | Which load pattern? | `<current> (current)` first, then the other two of Steady / Stress / Spike |
 
 **Steady (default)** runs at a constant user count. **Stress** ramps users until the system breaks (requires tuning thresholds once). **Spike** simulates a sudden burst then recovery.
 
@@ -118,12 +118,18 @@ Default to current `stress_profile` values if they exist, else use first-time de
 
 Then ask `Accounts` in a second `AskUserQuestion` call (same pattern as Steady).
 
-**Once set, reuse existing `stress_profile.degraded_error_rate` and `stress_profile.broken_error_rate` silently** (not re-asked every run). If `stress_profile` does not yet exist, ask these only on the first time:
+**Thresholds are asked once per project, then reused silently.** Before writing anything, check whether they're already set:
+
+```bash
+jq -e '.load_profile.stress_profile.broken_error_rate' projects/<config>.json > /dev/null 2>&1 && echo "set" || echo "ask"
+```
+
+If it prints `ask`, add these two questions to the same second `AskUserQuestion` call as `Accounts` (3 questions total). Store the answers as fractions (`5%` → `0.05`):
 
 | Header | Question | First option | Alternatives |
 |--------|----------|--------------|--------------|
-| `Degraded error rate` | Error rate threshold for "degraded"? | `5%` (first time) | 2% / 5% / 10% |
-| `Broken error rate` | Error rate threshold for "broken"? | `25%` (first time) | 10% / 25% / 50% |
+| `Degraded error rate` | Error rate threshold for "degraded"? | `5%` | 2% / 10% |
+| `Broken error rate` | Error rate threshold for "broken"? | `50%` | 25% / 75% |
 
 Compute `duration` from ramp parameters (do not ask): `DURATION=$(( ((MAX_USERS - START_USERS) / STEP_USERS + 2) * STEP_DURATION ))`
 
@@ -140,12 +146,18 @@ Default to current `spike_profile` values if they exist, else use first-time def
 
 Then ask `Accounts` in a second `AskUserQuestion` call (same pattern as Steady).
 
-**Once set, reuse existing `spike_profile.recovery_error_rate_tolerance` and `spike_profile.recovery_latency_tolerance_pct` silently** (not re-asked every run). If `spike_profile` does not yet exist, ask these only on the first time:
+**Recovery tolerances are asked once per project, then reused silently.** Before writing anything, check whether they're already set:
+
+```bash
+jq -e '.load_profile.spike_profile.recovery_error_rate_tolerance' projects/<config>.json > /dev/null 2>&1 && echo "set" || echo "ask"
+```
+
+If it prints `ask`, add these two questions to the same second `AskUserQuestion` call as `Accounts` (3 questions total). Store the answers as fractions (`2%` → `0.02`):
 
 | Header | Question | First option | Alternatives |
 |--------|----------|--------------|--------------|
-| `Recovery error rate tolerance` | Acceptable error rate after recovery? | `5%` (first time) | 2% / 5% / 10% |
-| `Recovery latency tolerance` | Acceptable latency % above baseline? | `50%` (first time) | 25% / 50% / 100% |
+| `Recovery error rate tolerance` | How close to baseline error rate counts as recovered? | `2%` | 1% / 5% |
+| `Recovery latency tolerance` | How close to baseline p95 counts as recovered? | `20%` | 10% / 50% |
 
 Compute `duration` from spike parameters (do not ask): `DURATION=$(( 2 * BASELINE_DURATION + SPIKE_DURATION + 30 ))`
 
@@ -207,21 +219,12 @@ jq --argjson su "$START_USERS" --argjson stp "$STEP_USERS" --argjson spd "$STEP_
    projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
 ```
 
-If this is the first time `stress_profile` is being created, also persist the tuning thresholds:
+If the threshold check in Step 2 printed `ask`, also persist the thresholds the user just chose (skip this when it printed `set`):
 
 ```bash
-# Check if stress_profile exists
-if ! jq -e '.load_profile.stress_profile' projects/<config>.json > /dev/null 2>&1; then
-  # First time — ask for and persist tuning thresholds
-  # (ask Degraded error rate and Broken error rate via AskUserQuestion)
-  
-  jq --argjson drate "$DEGRADED_ERROR_RATE" --argjson brate "$BROKEN_ERROR_RATE" \
-     '.load_profile.stress_profile |= . + {degraded_error_rate:$drate, broken_error_rate:$brate}' \
-     projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
-else
-  # Reuse existing thresholds silently (do not re-ask)
-  true
-fi
+jq --argjson drate "$DEGRADED_ERROR_RATE" --argjson brate "$BROKEN_ERROR_RATE" \
+   '.load_profile.stress_profile |= . + {degraded_error_rate:$drate, broken_error_rate:$brate}' \
+   projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
 ```
 
 Then persist the account-count answer (same as Steady).
@@ -239,21 +242,12 @@ jq --argjson bu "$BASELINE_USERS" --argjson spu "$SPIKE_USERS" --argjson spd "$S
    projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
 ```
 
-If this is the first time `spike_profile` is being created, also persist the tuning tolerances:
+If the tolerance check in Step 2 printed `ask`, also persist the tolerances the user just chose (skip this when it printed `set`):
 
 ```bash
-# Check if spike_profile exists
-if ! jq -e '.load_profile.spike_profile' projects/<config>.json > /dev/null 2>&1; then
-  # First time — ask for and persist tuning tolerances
-  # (ask Recovery error rate tolerance and Recovery latency tolerance via AskUserQuestion)
-  
-  jq --argjson rerate "$RECOVERY_ERROR_RATE_TOLERANCE" --argjson relat "$RECOVERY_LATENCY_TOLERANCE_PCT" \
-     '.load_profile.spike_profile |= . + {recovery_error_rate_tolerance:$rerate, recovery_latency_tolerance_pct:$relat}' \
-     projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
-else
-  # Reuse existing tolerances silently (do not re-ask)
-  true
-fi
+jq --argjson rerate "$RECOVERY_ERROR_RATE_TOLERANCE" --argjson relat "$RECOVERY_LATENCY_TOLERANCE_PCT" \
+   '.load_profile.spike_profile |= . + {recovery_error_rate_tolerance:$rerate, recovery_latency_tolerance_pct:$relat}' \
+   projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
 ```
 
 Then persist the account-count answer (same as Steady).
