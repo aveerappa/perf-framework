@@ -153,7 +153,8 @@ overall_pass = all(sla_results.values())
 # Analyze errors by type
 error_analysis = {}
 if len(failures) > 0:
-    error_counts = failures.groupby('Error').size().sort_values(ascending=False)
+    # Locust writes one row per distinct error message; the real count is in Occurrences.
+    error_counts = failures.groupby('Error')['Occurrences'].sum().sort_values(ascending=False)
     for error, count in error_counts.items():
         pct = (count / total_req) * 100
 
@@ -181,7 +182,7 @@ if len(failures) > 0:
 
 # Calculate success count
 success_count = total_req - total_fail
-error_analysis['HTTP 200'] = {
+error_analysis['Successful (2xx)'] = {
     'count': success_count,
     'percentage': (success_count / total_req) * 100 if total_req > 0 else 0
 }
