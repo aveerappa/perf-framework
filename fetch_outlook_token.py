@@ -5,6 +5,7 @@ JWT token expiry helpers for Outlook token refresh automation.
 import base64
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -208,6 +209,58 @@ def list_account_mailboxes(creds_path: Path) -> list[str]:
         raise ValueError(f"Credentials file {creds_path} must contain a JSON object (dict), got {type(data).__name__}")
 
     return sorted(data.keys())
+
+
+def select_accounts(
+    all_mailboxes: list[str],
+    max_accounts: Optional[int],
+    pinned: list[str],
+    rng=random,
+) -> list[str]:
+    """
+    Narrow the full list of mailboxes down to at most max_accounts, always
+    keeping every pinned mailbox that is actually present in the list.
+
+    If max_accounts is None, returns all_mailboxes unchanged (no cap
+    configured). Otherwise, every mailbox in pinned that is present in
+    all_mailboxes is always included in the result; a pinned mailbox not
+    found in all_mailboxes is silently ignored. If max_accounts is smaller
+    than the number of (present) pinned mailboxes, it is bumped up just
+    enough to fit them all. If the effective cap is at or above the total
+    number of mailboxes, all_mailboxes is returned unchanged. Otherwise,
+    the remaining slots (max_accounts minus the pinned count) are filled
+    by a random sample, via rng.sample, drawn from the non-pinned
+    mailboxes. The result never contains duplicates.
+
+    Args:
+        all_mailboxes: Every mailbox found in the credentials file
+        max_accounts: Maximum number of accounts to use this run, or None
+            for no cap (use every mailbox)
+        pinned: Mailboxes to always include in the result, regardless of
+            the cap
+        rng: Object exposing .sample(population, k) like the stdlib
+            random module (defaults to random; override with a fake in
+            tests for determinism)
+
+    Returns:
+        The selected list of mailboxes, with no duplicates
+    """
+    if max_accounts is None:
+        return list(all_mailboxes)
+
+    # Preserve pinned order, drop anything not in the credentials file,
+    # and de-duplicate in case pinned itself has repeats.
+    pinned_present = list(dict.fromkeys(m for m in pinned if m in all_mailboxes))
+
+    effective_max = max(max_accounts, len(pinned_present))
+    if effective_max >= len(all_mailboxes):
+        return list(all_mailboxes)
+
+    remaining_pool = [m for m in all_mailboxes if m not in pinned_present]
+    remaining_slots = effective_max - len(pinned_present)
+    extra = rng.sample(remaining_pool, remaining_slots) if remaining_slots > 0 else []
+
+    return pinned_present + extra
 
 
 def extract_jwt_from_session_value(raw_value: str) -> str:
@@ -552,14 +605,19 @@ def main(argv: list[str]) -> int:
     projects managing their token manually).
 
     Otherwise, resolves the credentials file and lists every account
-    (mailbox) found in it. For each account, an existing token in
-    credentials.jwt_tokens is reused as-is if it is still valid for at least
-    load_profile.duration (default 0) + DEFAULT_BUFFER_SECONDS more seconds;
-    otherwise the account is queued for a fresh fetch. All queued accounts
-    are fetched concurrently (one browser login per account). Each account's
-    fetch failure is caught individually and reported as a warning naming
-    the mailbox — it does not prevent other accounts from being fetched or
-    written.
+    (mailbox) found in it. That list is then narrowed by select_accounts
+    using token_source.max_accounts (an optional cap on how many accounts
+    this run uses; omitted/None means use every account) and
+    token_source.pinned_mailboxes (accounts always kept regardless of the
+    cap) — so the account list used for the rest of the run may be a
+    subset of the full credentials-file list. For each selected account,
+    an existing token in credentials.jwt_tokens is reused as-is if it is
+    still valid for at least load_profile.duration (default 0) +
+    DEFAULT_BUFFER_SECONDS more seconds; otherwise the account is queued
+    for a fresh fetch. All queued accounts are fetched concurrently (one
+    browser login per account). Each account's fetch failure is caught
+    individually and reported as a warning naming the mailbox — it does
+    not prevent other accounts from being fetched or written.
 
     The merged map of reused + freshly-fetched tokens is written back into
     the config file (accounts no longer present in the credentials file are
@@ -597,6 +655,12 @@ def main(argv: list[str]) -> int:
         mailboxes = list_account_mailboxes(creds_path)
         if not mailboxes:
             raise ValueError(f"No accounts found in credentials file: {creds_path}")
+
+        mailboxes = select_accounts(
+            mailboxes,
+            token_source.get("max_accounts"),
+            token_source.get("pinned_mailboxes", []),
+        )
 
         duration = config.get("load_profile", {}).get("duration", 0)
         existing_tokens = config.get("credentials", {}).get("jwt_tokens", {})

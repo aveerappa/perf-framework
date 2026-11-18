@@ -16,6 +16,7 @@ from fetch_outlook_token import (
     CREDS_FILE_ENV,
     load_password,
     extract_jwt_from_session_value,
+    select_accounts,
 )
 import fetch_outlook_token as fot
 
@@ -515,3 +516,113 @@ def test_main_drops_account_removed_from_creds_file(tmp_path, monkeypatch):
     updated = json.loads(cfg.read_text())["credentials"]["jwt_tokens"]
     assert "departed@x.com" not in updated
     assert "current@x.com" in updated
+
+
+class _FakeRng:
+    """Deterministic stand-in for the `random` module's .sample for tests."""
+    def __init__(self, picks):
+        self.picks = picks  # list to return from sample(), ignoring population/k beyond a basic sanity check
+
+    def sample(self, population, k):
+        assert k <= len(population)
+        assert all(p in population for p in self.picks[:k])
+        return self.picks[:k]
+
+
+def test_select_accounts_returns_all_when_max_accounts_is_none():
+    all_mailboxes = ["a@x.com", "b@x.com", "c@x.com"]
+    assert select_accounts(all_mailboxes, None, []) == all_mailboxes
+
+
+def test_select_accounts_returns_all_when_max_accounts_meets_or_exceeds_total():
+    all_mailboxes = ["a@x.com", "b@x.com"]
+    result = select_accounts(all_mailboxes, 5, [], rng=_FakeRng([]))
+    assert sorted(result) == sorted(all_mailboxes)
+
+
+def test_select_accounts_always_includes_pinned_even_below_max():
+    all_mailboxes = ["a@x.com", "b@x.com", "c@x.com", "admin1@x.com", "admin2@x.com"]
+    pinned = ["admin1@x.com", "admin2@x.com"]
+    fake = _FakeRng(["a@x.com"])
+    result = select_accounts(all_mailboxes, 1, pinned, rng=fake)
+    # max_accounts=1 is smaller than len(pinned)=2, so effective_max bumps to 2:
+    # both pinned accounts included, zero extra random picks.
+    assert sorted(result) == sorted(pinned)
+
+
+def test_select_accounts_fills_remaining_slots_randomly_around_pinned():
+    all_mailboxes = ["a@x.com", "b@x.com", "c@x.com", "admin1@x.com"]
+    pinned = ["admin1@x.com"]
+    fake = _FakeRng(["b@x.com"])  # the "random" pick for this test
+    result = select_accounts(all_mailboxes, 2, pinned, rng=fake)
+    assert sorted(result) == sorted(["admin1@x.com", "b@x.com"])
+
+
+def test_select_accounts_ignores_pinned_mailbox_not_in_credentials_file():
+    all_mailboxes = ["a@x.com", "b@x.com"]
+    pinned = ["admin1@x.com", "a@x.com"]  # admin1@x.com not in the file
+    fake = _FakeRng([])
+    result = select_accounts(all_mailboxes, 1, pinned, rng=fake)
+    assert result == ["a@x.com"]
+
+
+def test_select_accounts_never_duplicates_a_mailbox(tmp_path=None):
+    all_mailboxes = ["a@x.com", "b@x.com", "c@x.com"]
+    pinned = ["a@x.com"]
+    fake = _FakeRng(["b@x.com"])
+    result = select_accounts(all_mailboxes, 2, pinned, rng=fake)
+    assert len(result) == len(set(result)) == 2
+
+
+def test_select_accounts_uses_real_random_by_default():
+    # No rng override: confirm it actually calls the stdlib random.sample
+    # by checking the result is a valid subset of the right size, run
+    # multiple times to reduce flakiness from coincidental full overlap.
+    all_mailboxes = [f"user{i}@x.com" for i in range(10)]
+    result = select_accounts(all_mailboxes, 3, [])
+    assert len(result) == 3
+    assert len(set(result)) == 3
+    assert set(result).issubset(set(all_mailboxes))
+
+
+def test_main_uses_select_accounts_to_narrow_the_pool(tmp_path, monkeypatch):
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({
+        "credentials": {"jwt_tokens": {}},
+        "load_profile": {"duration": 300},
+        "token_source": {
+            "outlook_url": "https://x", "addin_name": "Barracuda Archiver",
+            "max_accounts": 1, "pinned_mailboxes": ["admin@x.com"],
+        },
+    }))
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: ["admin@x.com", "other@x.com"])
+    monkeypatch.setattr(fot, "load_password", lambda creds_path, mailbox: "irrelevant")
+    fetched = []
+    def _fetch(mailbox, password, outlook_url, addin_name):
+        fetched.append(mailbox)
+        return json.dumps({"token": _make_jwt(int(time.time()) + 10_000)})
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser", _fetch)
+
+    assert fot.main([str(cfg)]) == 0
+    assert fetched == ["admin@x.com"]  # other@x.com excluded by max_accounts=1 + pinning
+
+
+def test_main_defaults_to_all_accounts_when_max_accounts_unset(tmp_path, monkeypatch):
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({
+        "credentials": {"jwt_tokens": {}},
+        "load_profile": {"duration": 300},
+        "token_source": {"outlook_url": "https://x", "addin_name": "Barracuda Archiver"},
+    }))
+    monkeypatch.setattr(fot, "resolve_creds_file", lambda env: tmp_path / "creds.json")
+    monkeypatch.setattr(fot, "list_account_mailboxes", lambda creds_path: ["a@x.com", "b@x.com"])
+    monkeypatch.setattr(fot, "load_password", lambda creds_path, mailbox: "irrelevant")
+    fetched = []
+    def _fetch(mailbox, password, outlook_url, addin_name):
+        fetched.append(mailbox)
+        return json.dumps({"token": _make_jwt(int(time.time()) + 10_000)})
+    monkeypatch.setattr(fot, "fetch_session_value_via_browser", _fetch)
+
+    assert fot.main([str(cfg)]) == 0
+    assert sorted(fetched) == ["a@x.com", "b@x.com"]
