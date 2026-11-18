@@ -2,11 +2,31 @@ from locust import HttpUser, task
 import itertools
 import json
 import threading
+{% if endpoints|selectattr('dynamic_document_id')|list or endpoints|selectattr('dynamic_attachment')|list %}
+from urllib.parse import quote
+{% endif %}
 
 JWT_TOKENS = {{ jwt_tokens }}
 _token_cycle = itertools.cycle(JWT_TOKENS)
 _token_lock = threading.Lock()
 
+{% if search_payload %}
+def _resolve_archive_target(search_json):
+    """Pick a document id (and its attachment location, if any) from a /api/v1/search response."""
+    document_id = None
+    for group in search_json.get("date_groups", []):
+        for doc in group.get("documents", []):
+            doc_id = doc.get("_id")
+            if not doc_id:
+                continue
+            if document_id is None:
+                document_id = doc_id
+            fields = doc.get("fields", {})
+            has_attachment = bool(fields.get("has_attachment", [False])[0])
+            if has_attachment and fields.get("storage_location"):
+                return doc_id, fields["storage_location"][0]
+    return document_id, None
+{% endif %}
 
 class APIUser(HttpUser):
     host = "{{ base_url }}"
@@ -26,6 +46,23 @@ class APIUser(HttpUser):
             "Content-Type": "application/json"
         }
         {% endif %}
+        {% if endpoints|selectattr('dynamic_document_id')|list or endpoints|selectattr('dynamic_attachment')|list %}
+        self.document_id = None
+        self.attachment_location = None
+        {% endif %}
+        {% if search_payload %}
+        try:
+            resp = self.client.post(
+                "/api/v1/search",
+                headers=self.headers,
+                json=json.loads('''{{ search_payload }}'''),
+                name="/api/v1/search"
+            )
+            if resp.ok:
+                self.document_id, self.attachment_location = _resolve_archive_target(resp.json())
+        except Exception:
+            pass
+        {% endif %}
 
     {% for ep in endpoints %}
     @task({{ ep.weight }})
@@ -37,7 +74,23 @@ class APIUser(HttpUser):
         {% else %}
         headers = self.headers
         {% endif %}
-        {% if ep.payload %}
+        {% if ep.dynamic_attachment %}
+        if not self.document_id or not self.attachment_location:
+            return
+        self.client.{{ ep.method.lower() }}(
+            f"/api/v1/archive/documents/{self.document_id}/attachments/0?location={quote(self.attachment_location, safe='')}",
+            headers=headers,
+            name="/api/v1/archive/documents/[id]/attachments/[idx]"
+        )
+        {% elif ep.dynamic_document_id %}
+        if not self.document_id:
+            return
+        self.client.{{ ep.method.lower() }}(
+            f"/api/v1/archive/documents/{self.document_id}",
+            headers=headers,
+            name="/api/v1/archive/documents/[id]"
+        )
+        {% elif ep.payload %}
         payload = json.loads('''{{ ep.payload }}''')
         self.client.{{ ep.method.lower() }}(
             "{{ ep.path }}",

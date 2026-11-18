@@ -104,21 +104,30 @@ for i, ep in enumerate(config['endpoints']):
         'path': ep['path'],
         'weight': ep['weight'],
         'requires_auth': ep.get('requires_auth', False),
-        'requires_graph_token': ep.get('requires_graph_token', False)
+        'requires_graph_token': ep.get('requires_graph_token', False),
+        'dynamic_document_id': ep.get('dynamic_document_id', False),
+        'dynamic_attachment': ep.get('dynamic_attachment', False),
     }
-    if 'path_params' in ep:
+    if 'path_params' in ep and not ep_data['dynamic_document_id']:
         for param, value in ep['path_params'].items():
             ep_data['path'] = ep_data['path'].replace(f'{{{param}}}', value)
     if 'payload' in ep:
         ep_data['payload'] = json.dumps(ep['payload'])
     endpoints_data.append(ep_data)
 
+search_endpoint = next(
+    (e for e in config['endpoints'] if e.get('method') == 'POST' and e.get('path') == '/api/v1/search'),
+    None
+)
+search_payload = json.dumps(search_endpoint.get('payload')) if search_endpoint else None
+
 jwt_tokens_list = list(config['credentials']['jwt_tokens'].values()) if config['credentials'].get('jwt_tokens') else [config['credentials'].get('jwt_token', '')]
 locustfile = template.render(
     base_url=config['base_url'],
     jwt_tokens=jwt_tokens_list,
     graph_token=config['credentials'].get('graph_token', ''),
-    endpoints=endpoints_data
+    endpoints=endpoints_data,
+    search_payload=search_payload
 )
 
 with open(run_dir / 'locustfile.py', 'w') as f:
