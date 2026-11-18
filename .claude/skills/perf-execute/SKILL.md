@@ -334,11 +334,16 @@ template_path = f"templates/{service_type}-{auth_type}.py.j2"
 # users), not a singular `jwt_token` string. Falls back to the legacy
 # singular field only if no jwt_tokens map exists.
 # search_payload resolves archive-document and attachment IDs per-tenant instead of one hardcoded value.
+# Only set when some endpoint actually opts in — otherwise this project is unaffected, even if it has a /api/v1/search endpoint.
+has_dynamic_endpoint = any(
+    e.get('dynamic_document_id') or e.get('dynamic_attachment')
+    for e in config['endpoints']
+)
 search_endpoint = next(
     (e for e in config['endpoints'] if e.get('method') == 'POST' and e.get('path') == '/api/v1/search'),
     None
 )
-search_payload = json.dumps(search_endpoint['payload']) if search_endpoint else None
+search_payload = json.dumps(search_endpoint.get('payload')) if (has_dynamic_endpoint and search_endpoint) else None
 locustfile_content = renderer.render(template_path, {
     'base_url': config['base_url'],
     'jwt_tokens': list(config['credentials'].get('jwt_tokens', {}).values()) or [config['credentials'].get('jwt_token', '')],
