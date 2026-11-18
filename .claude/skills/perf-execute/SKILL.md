@@ -333,11 +333,18 @@ template_path = f"templates/{service_type}-{auth_type}.py.j2"
 # The template reads a `jwt_tokens` LIST (round-robined across simulated
 # users), not a singular `jwt_token` string. Falls back to the legacy
 # singular field only if no jwt_tokens map exists.
+# search_payload resolves archive-document and attachment IDs per-tenant instead of one hardcoded value.
+search_endpoint = next(
+    (e for e in config['endpoints'] if e.get('method') == 'POST' and e.get('path') == '/api/v1/search'),
+    None
+)
+search_payload = json.dumps(search_endpoint['payload']) if search_endpoint else None
 locustfile_content = renderer.render(template_path, {
     'base_url': config['base_url'],
     'jwt_tokens': list(config['credentials'].get('jwt_tokens', {}).values()) or [config['credentials'].get('jwt_token', '')],
     'api_key': config['credentials'].get('api_key'),
-    'endpoints': config['endpoints']
+    'endpoints': config['endpoints'],
+    'search_payload': search_payload
 })
 
 # Save to locustfile.py

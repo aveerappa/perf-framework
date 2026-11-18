@@ -53,9 +53,7 @@
       "requires_auth": true,
       "weight": 15,
       "description": "Retrieve archived document",
-      "path_params": {
-        "documentId": "184e9445f18e4bfda25311bc354e5375f8f14a75"
-      }
+      "dynamic_document_id": true
     },
     {
       "path": "/api/v1/archive/documents/{documentId}/attachments/{attachmentIdx}",
@@ -63,10 +61,8 @@
       "requires_auth": true,
       "weight": 10,
       "description": "Retrieve document attachment",
-      "path_params": {
-        "documentId": "184e9445f18e4bfda25311bc354e5375f8f14a75",
-        "attachmentIdx": "0?location=s3:%2F%2Fbcas-qa-ue2-messages%2Ftenant_id%3Dbma_e2c49c6f-61cb-44e8-b2ba-3e5a020ea495%2Fday%3D2026-11-12%2F184e9445f18e4bfda25311bc354e5375f8f14a75.zstd"
-      }
+      "dynamic_document_id": true,
+      "dynamic_attachment": true
     },
     {
       "path": "/api/v1/search",
