@@ -818,15 +818,13 @@ def _window_metrics(window, history):
     rows = history[(history['Timestamp'] >= start_dt) & (history['Timestamp'] < end_dt) & (history['Name'] == 'Aggregated')]
     if rows.empty:
         return {'error_rate': None, 'p95': None, 'rps': None}
-    total_requests = rows['Requests/s'].sum() if 'Requests/s' in rows else None
-    last_row = rows.iloc[-1]
-    reqs = last_row.get('Total Request Count', None)
-    fails = last_row.get('Total Failure Count', None)
-    error_rate = (fails / reqs) if reqs else None
+    total_reqs_per_sec = rows['Requests/s'].sum()
+    total_fails_per_sec = rows['Failures/s'].sum()
+    error_rate = (total_fails_per_sec / total_reqs_per_sec) if total_reqs_per_sec else None
     return {
         'error_rate': error_rate,
-        'p95': last_row.get('95%', None),
-        'rps': last_row.get('Requests/s', None),
+        'p95': rows['95%'].mean(),
+        'rps': rows['Requests/s'].mean(),
     }
 
 
@@ -871,8 +869,8 @@ if test_type == 'spike' and stage_windows:
         recovery_rows = history[(history['Timestamp'] >= pd.to_datetime(recovery_window['start'], unit='s')) & (history['Name'] == 'Aggregated')].sort_values('Timestamp')
         consecutive = 0
         for _, row in recovery_rows.iterrows():
-            reqs, fails = row.get('Total Request Count'), row.get('Total Failure Count')
-            cur_error_rate = (fails / reqs) if reqs else 0
+            row_reqs, row_fails = row.get('Requests/s', 0), row.get('Failures/s', 0)
+            cur_error_rate = (row_fails / row_reqs) if row_reqs else 0
             cur_p95 = row.get('95%', 0)
             within_error = abs(cur_error_rate - baseline_metrics['error_rate']) <= profile.get('recovery_error_rate_tolerance', 0.02)
             within_latency = baseline_metrics['p95'] and abs(cur_p95 - baseline_metrics['p95']) <= baseline_metrics['p95'] * profile.get('recovery_latency_tolerance_pct', 0.20)
