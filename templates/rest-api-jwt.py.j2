@@ -5,6 +5,9 @@ import threading
 {% if endpoints|selectattr('dynamic_document_id')|list or endpoints|selectattr('dynamic_attachment')|list %}
 from urllib.parse import quote
 {% endif %}
+{% if search_payload %}
+from locust import events
+{% endif %}
 
 JWT_TOKENS = {{ jwt_tokens }}
 _token_cycle = itertools.cycle(JWT_TOKENS)
@@ -26,6 +29,18 @@ def _resolve_archive_target(search_json):
             if has_attachment and fields.get("storage_location"):
                 return doc_id, fields["storage_location"][0]
     return document_id, None
+
+_resolution_stats = {"with_document": 0, "with_attachment": 0, "no_document": 0}
+_resolution_stats_lock = threading.Lock()
+
+@events.test_stop.add_listener
+def _print_resolution_summary(environment, **kwargs):
+    with _resolution_stats_lock:
+        print(
+            f"Archive document resolution: {_resolution_stats['with_document']} user(s) found a document, "
+            f"{_resolution_stats['with_attachment']} of those found an attachment, "
+            f"{_resolution_stats['no_document']} user(s) found nothing (archive/attachment tasks skipped for them)."
+        )
 {% endif %}
 
 class APIUser(HttpUser):
@@ -60,8 +75,16 @@ class APIUser(HttpUser):
             )
             if resp.ok:
                 self.document_id, self.attachment_location = _resolve_archive_target(resp.json())
+            with _resolution_stats_lock:
+                if self.document_id:
+                    _resolution_stats["with_document"] += 1
+                    if self.attachment_location:
+                        _resolution_stats["with_attachment"] += 1
+                else:
+                    _resolution_stats["no_document"] += 1
         except Exception:
-            pass
+            with _resolution_stats_lock:
+                _resolution_stats["no_document"] += 1
         {% endif %}
 
     {% for ep in endpoints %}

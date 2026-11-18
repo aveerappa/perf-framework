@@ -1,5 +1,4 @@
 import importlib.util
-import sys
 from pathlib import Path
 from perf_framework.template_renderer import TemplateRenderer
 
@@ -157,3 +156,15 @@ def test_project_without_any_dynamic_endpoints_is_unaffected(tmp_path):
     _, code = _render_and_import(tmp_path, context)
     assert "_resolve_archive_target" not in code
     assert "self.document_id" not in code
+
+
+def test_resolution_summary_counters_and_listener_present(tmp_path):
+    """Test that resolution summary counters and listener are emitted when search_payload is set."""
+    _, code = _render_and_import(tmp_path, _BASE_CONTEXT)
+    # Counters and listener should be present
+    assert "_resolution_stats" in code
+    assert "_resolution_stats_lock" in code
+    assert "@events.test_stop.add_listener" in code
+    assert "_print_resolution_summary" in code
+    assert "Archive document resolution:" in code
+    assert "from locust import events" in code

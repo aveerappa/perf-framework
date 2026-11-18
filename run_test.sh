@@ -115,11 +115,15 @@ for i, ep in enumerate(config['endpoints']):
         ep_data['payload'] = json.dumps(ep['payload'])
     endpoints_data.append(ep_data)
 
+has_dynamic_endpoint = any(
+    e.get('dynamic_document_id') or e.get('dynamic_attachment')
+    for e in config['endpoints']
+)
 search_endpoint = next(
     (e for e in config['endpoints'] if e.get('method') == 'POST' and e.get('path') == '/api/v1/search'),
     None
 )
-search_payload = json.dumps(search_endpoint.get('payload')) if search_endpoint else None
+search_payload = json.dumps(search_endpoint.get('payload')) if (has_dynamic_endpoint and search_endpoint) else None
 
 jwt_tokens_list = list(config['credentials']['jwt_tokens'].values()) if config['credentials'].get('jwt_tokens') else [config['credentials'].get('jwt_token', '')]
 locustfile = template.render(
