@@ -70,6 +70,17 @@ if actual_duration > 0:
     config['load_profile']['actual_duration'] = actual_duration
 else:
     config['load_profile']['actual_duration'] = config['load_profile']['duration']
+
+# Load stage transition log (written by stress/spike LoadTestShape classes, when opted in)
+STAGE_LOG_FILE = RUN_DIR / 'stage_log.jsonl'
+stage_log = []
+if STAGE_LOG_FILE.exists():
+    with open(STAGE_LOG_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                stage_log.append(json.loads(line))
+
 failures = pd.read_csv(RESULTS_DIR / 'stats_failures.csv')
 
 # Calculate metrics
@@ -789,6 +800,109 @@ else:
     fig_pod_count = None
     fig_cpu_histogram = None
     fig_mem_histogram = None
+
+# Load pattern analysis (stress/spike stage windows and auto-flagged findings)
+def _stage_windows(stage_log):
+    """Pair consecutive stage_log entries into [start, end) windows; the last stage's window extends to the data's last timestamp."""
+    windows = []
+    for i, entry in enumerate(stage_log):
+        start = entry['timestamp']
+        end = stage_log[i + 1]['timestamp'] if i + 1 < len(stage_log) else history['Timestamp'].max().timestamp()
+        windows.append({'stage': entry['stage'], 'target_users': entry['target_users'], 'start': start, 'end': end})
+    return windows
+
+
+def _window_metrics(window, history):
+    start_dt = pd.to_datetime(window['start'], unit='s')
+    end_dt = pd.to_datetime(window['end'], unit='s')
+    rows = history[(history['Timestamp'] >= start_dt) & (history['Timestamp'] < end_dt) & (history['Name'] == 'Aggregated')]
+    if rows.empty:
+        return {'error_rate': None, 'p95': None, 'rps': None}
+    total_requests = rows['Requests/s'].sum() if 'Requests/s' in rows else None
+    last_row = rows.iloc[-1]
+    reqs = last_row.get('Total Request Count', None)
+    fails = last_row.get('Total Failure Count', None)
+    error_rate = (fails / reqs) if reqs else None
+    return {
+        'error_rate': error_rate,
+        'p95': last_row.get('95%', None),
+        'rps': last_row.get('Requests/s', None),
+    }
+
+
+stage_windows = _stage_windows(stage_log) if stage_log else []
+test_type = config.get('load_profile', {}).get('test_type', 'steady')
+
+stress_findings = []
+spike_findings = []
+
+if test_type == 'stress' and stage_windows:
+    profile = config['load_profile'].get('stress_profile', {})
+    degraded_at = None
+    broken_at = None
+    for w in stage_windows:
+        m = _window_metrics(w, history)
+        if m['error_rate'] is None:
+            continue
+        if degraded_at is None and m['error_rate'] >= profile.get('degraded_error_rate', 0.05):
+            degraded_at = w
+        if broken_at is None and m['error_rate'] >= profile.get('broken_error_rate', 0.50):
+            broken_at = w
+    if degraded_at:
+        stress_findings.append(f"First exceeded {profile.get('degraded_error_rate', 0.05)*100:.0f}% error rate at {degraded_at['stage']} ({degraded_at['target_users']} users)")
+    else:
+        stress_findings.append(f"Did not cross {profile.get('degraded_error_rate', 0.05)*100:.0f}% error rate within the tested range")
+    if broken_at:
+        stress_findings.append(f"Breaking point: first exceeded {profile.get('broken_error_rate', 0.50)*100:.0f}% error rate at {broken_at['stage']} ({broken_at['target_users']} users)")
+    else:
+        stress_findings.append(f"Did not cross {profile.get('broken_error_rate', 0.50)*100:.0f}% error rate (no breaking point found) up to {profile.get('max_users', '?')} users")
+
+if test_type == 'spike' and stage_windows:
+    profile = config['load_profile'].get('spike_profile', {})
+    baseline_window = next((w for w in stage_windows if w['stage'] == 'baseline'), None)
+    spike_window = next((w for w in stage_windows if w['stage'] == 'spike'), None)
+    recovery_window = next((w for w in stage_windows if w['stage'] == 'recovery'), None)
+    baseline_metrics = _window_metrics(baseline_window, history) if baseline_window else {'error_rate': None, 'p95': None}
+    spike_metrics = _window_metrics(spike_window, history) if spike_window else {'error_rate': None, 'p95': None}
+    spike_findings.append(f"Baseline: error rate {(baseline_metrics['error_rate'] or 0)*100:.1f}%, p95 {baseline_metrics['p95']}ms")
+    spike_findings.append(f"During spike ({profile.get('spike_users', '?')} users): error rate {(spike_metrics['error_rate'] or 0)*100:.1f}%, p95 {spike_metrics['p95']}ms")
+    recovered_at = None
+    if recovery_window and baseline_metrics['error_rate'] is not None and baseline_metrics['p95'] is not None:
+        recovery_rows = history[(history['Timestamp'] >= pd.to_datetime(recovery_window['start'], unit='s')) & (history['Name'] == 'Aggregated')].sort_values('Timestamp')
+        consecutive = 0
+        for _, row in recovery_rows.iterrows():
+            reqs, fails = row.get('Total Request Count'), row.get('Total Failure Count')
+            cur_error_rate = (fails / reqs) if reqs else 0
+            cur_p95 = row.get('95%', 0)
+            within_error = abs(cur_error_rate - baseline_metrics['error_rate']) <= profile.get('recovery_error_rate_tolerance', 0.02)
+            within_latency = baseline_metrics['p95'] and abs(cur_p95 - baseline_metrics['p95']) <= baseline_metrics['p95'] * profile.get('recovery_latency_tolerance_pct', 0.20)
+            if within_error and within_latency:
+                consecutive += 1
+                if consecutive >= 2 and recovered_at is None:
+                    recovered_at = row['Timestamp'].timestamp() - spike_window['end']
+            else:
+                consecutive = 0
+    if recovered_at is not None:
+        spike_findings.append(f"Recovered to baseline {recovered_at:.0f}s after the spike ended")
+    else:
+        spike_findings.append(f"Did not recover to baseline within the {profile.get('baseline_duration', '?')}s post-spike window")
+
+# Build the Load Pattern Timeline chart (stress/spike runs only)
+fig_load_pattern = None
+if stage_windows:
+    fig_load_pattern = make_subplots(specs=[[{"secondary_y": True}]])
+    stage_times = [w['start'] for w in stage_windows] + [stage_windows[-1]['end']]
+    stage_users = [w['target_users'] for w in stage_windows] + [stage_windows[-1]['target_users']]
+    fig_load_pattern.add_trace(go.Scatter(
+        x=pd.to_datetime(stage_times, unit='s'), y=stage_users,
+        mode='lines', line=dict(shape='hv', color=COLORS['neutral']), name='Target Users'
+    ), secondary_y=True)
+    agg_history = history[history['Name'] == 'Aggregated'].sort_values('Timestamp')
+    fig_load_pattern.add_trace(go.Scatter(
+        x=agg_history['Timestamp'], y=agg_history['95%'],
+        mode='lines', line=dict(color=COLORS['danger']), name='p95 (ms)'
+    ), secondary_y=False)
+    fig_load_pattern.update_layout(title='Load Pattern Timeline', plot_bgcolor=COLORS['card'])
 
 # Generate recommendations
 recommendations = []
@@ -1870,7 +1984,30 @@ else:
 
 html_template += """
         </div>
+"""
 
+if stage_windows:
+    html_template += """
+        <!-- Section 11: Load Pattern Timeline -->
+        <div class="section">
+            <div class="section-header">
+                <div class="section-number">11</div>
+                <div class="section-title">Load Pattern Timeline</div>
+            </div>
+    """
+    if fig_load_pattern is not None:
+        html_template += f"""
+            <div class="chart-container">
+                {fig_load_pattern.to_html(include_plotlyjs=False, div_id='chart-load-pattern')}
+            </div>
+        """
+    for finding in (stress_findings + spike_findings):
+        html_template += f'<p>{finding}</p>'
+    html_template += """
+        </div>
+    """
+
+html_template += """
     </div>
 
     <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
@@ -1886,5 +2023,5 @@ print("=" * 70)
 print(f"✅ Enterprise report generated successfully!")
 print(f"📊 Report: {OUTPUT_FILE}")
 print(f"🎨 Barracuda branding applied")
-print(f"📋 All 12 sections included")
+print(f"📋 All 11 sections included")
 print("=" * 70)
