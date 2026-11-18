@@ -64,8 +64,21 @@ Then ask for the **full load profile** in ONE AskUserQuestion call with five que
 
 ```bash
 jq -r '.load_profile | "\(.users) \(.spawn_rate) \(.duration) \(.target_rps)"' projects/<config>.json
-jq -r '.credentials.jwt_tokens | keys | length' projects/<config>.json
 jq -r '.token_source.max_accounts // empty' projects/<config>.json
+
+# N = total accounts available, read from the credentials file itself (NOT from
+# projects/<config>.json's credentials.jwt_tokens — once max_accounts has narrowed
+# a run, fetch_outlook_token.py only writes tokens for the selected subset back into
+# the project config, so that map under-reports the true total after the first capped
+# run). Resolve the same way fetch_outlook_token.py's resolve_creds_file() does:
+# $OUTLOOK_CREDS_FILE if set, else the first of its standard fallback locations that exists.
+CREDS_FILE="${OUTLOOK_CREDS_FILE:-}"
+if [ -z "$CREDS_FILE" ]; then
+  for candidate in "$HOME/.config/perf-framework/outlook-creds.json" "$HOME/.perf-framework/outlook-creds.json"; do
+    [ -f "$candidate" ] && CREDS_FILE="$candidate" && break
+  done
+fi
+jq -r 'keys | length' "$CREDS_FILE"
 ```
 
 | Header | Question | First option | Alternatives |
@@ -78,7 +91,7 @@ jq -r '.token_source.max_accounts // empty' projects/<config>.json
 
 Drop any alternative equal to the current value. `target_rps` is informational only — Locust does not consume it; it is recorded in the config and shown in the report.
 
-For `Accounts`, `N` is the live JWT token count read above. If `token_source.max_accounts` is unset, the first option is `All (N) (current)` and the alternatives are two smaller fixed numbers (e.g. `2` / `5`, dropping any that are ≥ N). If `max_accounts` is already set to some `M`, the first option is `M (current)` and the alternatives are `All (N)` plus one smaller fixed number. Whatever account count is picked, pinned mailboxes (`token_source.pinned_mailboxes`) are always included on top of the cap — that's handled by `select_accounts()` in `fetch_outlook_token.py`, not by anything in this doc.
+For `Accounts`, `N` is the total-accounts count read from the credentials file above (the single source of truth for "every account that exists" — the same one `fetch_outlook_token.py`'s `list_account_mailboxes()` uses). If `token_source.max_accounts` is unset, the first option is `All (N) (current)` and the alternatives are two smaller fixed numbers (e.g. `2` / `5`, dropping any that are ≥ N). If `max_accounts` is already set to some `M`, the first option is `M (current)` and the alternatives are `All (N)` plus one smaller fixed number. Whatever account count is picked, pinned mailboxes (`token_source.pinned_mailboxes`) are always included on top of the cap — that's handled by `select_accounts()` in `fetch_outlook_token.py`, not by anything in this doc.
 
 ### Step 3: Persist the Load Profile
 
@@ -164,9 +177,9 @@ Claude: Asks five questions — Users [100 (current) / 50 / 200 / 500],
         Spawn rate [50 (current) / 10 / 25 / 100],
         Duration [900s (current) / 60s / 300s / 600s],
         Target RPS [500 (current) / 100 / 250 / 1000],
-        Accounts [All (10) (current) / 2 / 5]
+        Accounts [All (11) (current) / 2 / 5]
 
-User: 100 users, 50/s, 300s, 500 rps, all 10 accounts
+User: 100 users, 50/s, 300s, 500 rps, all 11 accounts
 
 Claude: Writes load_profile into projects/bcas-add-in-config.json
 Claude: Runs ./preflight.sh projects/bcas-add-in-config.json   (foreground; browser may open for SSO)
