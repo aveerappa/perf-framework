@@ -60,7 +60,23 @@ Options:
 3. payments-api-config.json - Payments API
 ```
 
-Then ask for the **full load profile** in ONE AskUserQuestion call with five questions. Read the current values from the config first:
+First, ask for the **test type** in one AskUserQuestion call. Read the current value from the config:
+
+```bash
+jq -r '.load_profile.test_type // "steady"' projects/<config>.json
+```
+
+| Header | Question | Options |
+|--------|----------|---------|
+| `Test type` | Which load pattern? | `Steady (current)` / `Stress` / `Spike` |
+
+**Steady (default)** runs at a constant user count. **Stress** ramps users until the system breaks (requires tuning thresholds once). **Spike** simulates a sudden burst then recovery.
+
+Then, **branch the subsequent question batch on the test type answer**:
+
+### For Steady: Ask the standard 5-question load profile batch
+
+Read the current values from the config first:
 
 ```bash
 jq -r '.load_profile | "\(.users) \(.spawn_rate) \(.duration) \(.target_rps)"' projects/<config>.json
@@ -89,21 +105,86 @@ jq -r 'keys | length' "$CREDS_FILE"
 | `Target RPS` | Target requests per second? | `<current> (current)` | 100 / 250 / 1000 |
 | `Accounts` | How many accounts to use? | `All (N) (current)` — or `<max_accounts> (current)` if set | see below |
 
+### For Stress: Ask a 4-question ramp-tuning batch, then Accounts separately
+
+Default to current `stress_profile` values if they exist, else use first-time defaults:
+
+| Header | Question | First option | Alternatives |
+|--------|----------|--------------|--------------|
+| `Start users` | Starting user count? | `<current> (current)` or `50` (first time) | 10 / 25 / 100 |
+| `Step users` | Ramp increment (users per step)? | `<current> (current)` or `50` (first time) | 10 / 25 / 100 |
+| `Step duration` | Duration per step? | `<current>s (current)` or `60s` (first time) | 30s / 60s / 120s |
+| `Max users` | Maximum user count? | `<current> (current)` or `1000` (first time) | 500 / 1000 / 2000 |
+
+Then ask `Accounts` in a second `AskUserQuestion` call (same pattern as Steady).
+
+**Once set, reuse existing `stress_profile.degraded_error_rate` and `stress_profile.broken_error_rate` silently** (not re-asked every run). If `stress_profile` does not yet exist, ask these only on the first time:
+
+| Header | Question | First option | Alternatives |
+|--------|----------|--------------|--------------|
+| `Degraded error rate` | Error rate threshold for "degraded"? | `5%` (first time) | 2% / 5% / 10% |
+| `Broken error rate` | Error rate threshold for "broken"? | `25%` (first time) | 10% / 25% / 50% |
+
+Compute `duration` from ramp parameters (do not ask): `DURATION=$(( ((MAX_USERS - START_USERS) / STEP_USERS + 2) * STEP_DURATION ))`
+
+### For Spike: Ask a 4-question spike-tuning batch, then Accounts separately
+
+Default to current `spike_profile` values if they exist, else use first-time defaults:
+
+| Header | Question | First option | Alternatives |
+|--------|----------|--------------|--------------|
+| `Baseline users` | Baseline user count? | `<current> (current)` or `50` (first time) | 10 / 25 / 100 |
+| `Spike users` | Peak user count during spike? | `<current> (current)` or `500` (first time) | 100 / 500 / 1000 |
+| `Spike duration` | Spike duration? | `<current>s (current)` or `60s` (first time) | 30s / 60s / 120s |
+| `Baseline duration` | Baseline (pre/post-spike) duration? | `<current>s (current)` or `120s` (first time) | 60s / 120s / 300s |
+
+Then ask `Accounts` in a second `AskUserQuestion` call (same pattern as Steady).
+
+**Once set, reuse existing `spike_profile.recovery_error_rate_tolerance` and `spike_profile.recovery_latency_tolerance_pct` silently** (not re-asked every run). If `spike_profile` does not yet exist, ask these only on the first time:
+
+| Header | Question | First option | Alternatives |
+|--------|----------|--------------|--------------|
+| `Recovery error rate tolerance` | Acceptable error rate after recovery? | `5%` (first time) | 2% / 5% / 10% |
+| `Recovery latency tolerance` | Acceptable latency % above baseline? | `50%` (first time) | 25% / 50% / 100% |
+
+Compute `duration` from spike parameters (do not ask): `DURATION=$(( 2 * BASELINE_DURATION + SPIKE_DURATION + 30 ))`
+
 Drop any alternative equal to the current value. `target_rps` is informational only — Locust does not consume it; it is recorded in the config and shown in the report.
 
 For `Accounts`, `N` is the total-accounts count read from the credentials file above (the single source of truth for "every account that exists" — the same one `fetch_outlook_token.py`'s `list_account_mailboxes()` uses). If `token_source.max_accounts` is unset, the first option is `All (N) (current)` and the alternatives are two smaller fixed numbers (e.g. `2` / `5`, dropping any that are ≥ N). If `max_accounts` is already set to some `M`, the first option is `M (current)` and the alternatives are `All (N)` plus one smaller fixed number. Pinned mailboxes (`token_source.pinned_mailboxes`) always count toward this number and are always included — if the chosen number is smaller than the number of pinned accounts, it's automatically raised to fit them. For example, with 2 pinned admin accounts, choosing `5` gives 5 accounts total (2 pinned + 3 random), not 7; choosing `2` gives just the 2 pinned accounts with no random ones added. This is handled by `select_accounts()` in `fetch_outlook_token.py`, not by anything in this doc. Note: the random portion is redrawn fresh on every run (not cached), so a capped run usually needs a fresh login for its non-pinned accounts even if they were used in a recent prior run.
 
-### Step 3: Persist the Load Profile
+### Step 3: Persist the Test Type and Load Profile
 
-Write the answers back so they become the next run's defaults:
+**Step 3a: Persist test_type and clear stale profile blocks**
+
+Always write `load_profile.test_type` with the chosen value. When switching test types, delete the profile block(s) from the previous type:
 
 ```bash
-jq --argjson u "$USERS" --argjson s "$SPAWN" --argjson d "$DURATION" --argjson r "$TARGET_RPS" \
-   '.load_profile = {users:$u, spawn_rate:$s, duration:$d, target_rps:$r}' \
+# If user chose Steady, clear stress_profile and spike_profile
+jq '.load_profile.test_type = "steady" | del(.load_profile.stress_profile, .load_profile.spike_profile)' \
+   projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
+
+# If user chose Stress, clear spike_profile (keep stress_profile)
+jq '.load_profile.test_type = "stress" | del(.load_profile.spike_profile)' \
+   projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
+
+# If user chose Spike, clear stress_profile (keep spike_profile)
+jq '.load_profile.test_type = "spike" | del(.load_profile.stress_profile)' \
    projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
 ```
 
-Persist the account-count answer separately, into `token_source.max_accounts`. Choosing "All" removes the key entirely (so the default — use every account — applies cleanly); choosing a number sets it:
+**Step 3b: Persist the load profile based on test_type**
+
+**For Steady:**
+Write users, spawn_rate, duration, and target_rps to `load_profile` (same as before):
+
+```bash
+jq --argjson u "$USERS" --argjson s "$SPAWN" --argjson d "$DURATION" --argjson r "$TARGET_RPS" \
+   '.load_profile |= . + {users:$u, spawn_rate:$s, duration:$d, target_rps:$r}' \
+   projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
+```
+
+Then persist the account-count answer separately, into `token_source.max_accounts`. Choosing "All" removes the key entirely (so the default — use every account — applies cleanly); choosing a number sets it:
 
 ```bash
 if [ "$ACCOUNTS" = "all" ]; then
@@ -112,6 +193,70 @@ else
   jq --argjson a "$ACCOUNTS" '.token_source.max_accounts = $a' projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
 fi
 ```
+
+**For Stress:**
+Write start_users, step_users, step_duration, max_users, and computed duration to `load_profile.stress_profile`:
+
+```bash
+DURATION=$(( ((MAX_USERS - START_USERS) / STEP_USERS + 2) * STEP_DURATION ))
+
+jq --argjson su "$START_USERS" --argjson stp "$STEP_USERS" --argjson spd "$STEP_DURATION" \
+   --argjson mu "$MAX_USERS" --argjson d "$DURATION" \
+   '.load_profile.stress_profile |= . + {start_users:$su, step_users:$stp, step_duration:$spd, max_users:$mu} | 
+    .load_profile.duration = $d' \
+   projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
+```
+
+If this is the first time `stress_profile` is being created, also persist the tuning thresholds:
+
+```bash
+# Check if stress_profile exists
+if ! jq -e '.load_profile.stress_profile' projects/<config>.json > /dev/null 2>&1; then
+  # First time — ask for and persist tuning thresholds
+  # (ask Degraded error rate and Broken error rate via AskUserQuestion)
+  
+  jq --argjson drate "$DEGRADED_ERROR_RATE" --argjson brate "$BROKEN_ERROR_RATE" \
+     '.load_profile.stress_profile |= . + {degraded_error_rate:$drate, broken_error_rate:$brate}' \
+     projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
+else
+  # Reuse existing thresholds silently (do not re-ask)
+  true
+fi
+```
+
+Then persist the account-count answer (same as Steady).
+
+**For Spike:**
+Write baseline_users, spike_users, spike_duration, baseline_duration, and computed duration to `load_profile.spike_profile`:
+
+```bash
+DURATION=$(( 2 * BASELINE_DURATION + SPIKE_DURATION + 30 ))
+
+jq --argjson bu "$BASELINE_USERS" --argjson spu "$SPIKE_USERS" --argjson spd "$SPIKE_DURATION" \
+   --argjson bld "$BASELINE_DURATION" --argjson d "$DURATION" \
+   '.load_profile.spike_profile |= . + {baseline_users:$bu, spike_users:$spu, spike_duration:$spd, baseline_duration:$bld} | 
+    .load_profile.duration = $d' \
+   projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
+```
+
+If this is the first time `spike_profile` is being created, also persist the tuning tolerances:
+
+```bash
+# Check if spike_profile exists
+if ! jq -e '.load_profile.spike_profile' projects/<config>.json > /dev/null 2>&1; then
+  # First time — ask for and persist tuning tolerances
+  # (ask Recovery error rate tolerance and Recovery latency tolerance via AskUserQuestion)
+  
+  jq --argjson rerate "$RECOVERY_ERROR_RATE_TOLERANCE" --argjson relat "$RECOVERY_LATENCY_TOLERANCE_PCT" \
+     '.load_profile.spike_profile |= . + {recovery_error_rate_tolerance:$rerate, recovery_latency_tolerance_pct:$relat}' \
+     projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
+else
+  # Reuse existing tolerances silently (do not re-ask)
+  true
+fi
+```
+
+Then persist the account-count answer (same as Steady).
 
 ### Step 4: AWS SSO Configuration
 
@@ -173,6 +318,11 @@ Which project would you like to test?"
 
 User: Select option 1 (bcas-add-in)
 
+Claude: First, asks test type:
+        "Test type: Steady (current) / Stress / Spike"
+
+User: Steady
+
 Claude: Asks five questions — Users [100 (current) / 50 / 200 / 500],
         Spawn rate [50 (current) / 10 / 25 / 100],
         Duration [900s (current) / 60s / 300s / 600s],
@@ -181,7 +331,7 @@ Claude: Asks five questions — Users [100 (current) / 50 / 200 / 500],
 
 User: 100 users, 50/s, 300s, 500 rps, all 11 accounts
 
-Claude: Writes load_profile into projects/bcas-add-in-config.json
+Claude: Writes load_profile (with test_type: "steady") into projects/bcas-add-in-config.json
 Claude: Runs ./preflight.sh projects/bcas-add-in-config.json   (foreground; browser may open for SSO)
         → ✅ PRE-FLIGHT PASSED
 Claude: Runs ./run_test.sh bcas-add-in-config.json 300          (background + Monitor)
@@ -191,7 +341,7 @@ Claude: Runs ./run_test.sh bcas-add-in-config.json 300          (background + Mo
 
 If user provides config name directly: `/perf-execute bcas-add-in-config.json`
 - Skip project selection
-- STILL ask the full load profile (Step 2) and persist it (Step 3)
+- STILL ask test type (Step 1) and load profile (Step 2) and persist it (Step 3)
 - STILL run `./preflight.sh` in the foreground (Step 4) — never skip it
 - Run after preflight exits 0
 
@@ -545,11 +695,14 @@ Actions:
    - bcas-add-in-config.json - BCAS Add-in API
    - orders-api-config.json - Orders API
 4. User selects: bcas-add-in-config.json
-5. Ask load profile (users, spawn_rate, duration, target_rps, account count) — current config values first
-6. User answers: 100 users, 50/s, 300s, 500 rps, all accounts
-7. Write load_profile to projects/bcas-add-in-config.json
+5. Ask test type (Steady/Stress/Spike)
+6. Based on test type, ask appropriate load profile questions
+   - Steady: users, spawn_rate, duration, target_rps, account count
+   - Stress: start_users, step_users, step_duration, max_users, (degraded/broken thresholds if first time), account count
+   - Spike: baseline_users, spike_users, spike_duration, baseline_duration, (recovery tolerances if first time), account count
+7. Write load_profile with test_type and profile block to projects/bcas-add-in-config.json
 8. Run ./preflight.sh projects/bcas-add-in-config.json in foreground; stop on non-zero
-9. Run: ./run_test.sh bcas-add-in-config.json 300
+9. Run: ./run_test.sh bcas-add-in-config.json <duration>
 10. Collect K8s metrics automatically
 11. Generate unified report
 12. Open PERFORMANCE_REPORT.html
@@ -561,12 +714,13 @@ User: /perf-execute bcas-add-in-config.json
 
 Actions:
 1. Find config in projects/ folder
-2. Ask load profile (users, spawn_rate, duration, target_rps, account count)
-3. Write load_profile to config
-4. Run ./preflight.sh in foreground; stop on non-zero
-5. Run: ./run_test.sh bcas-add-in-config.json <duration>
-6. Collect K8s metrics
-7. Generate report
+2. Ask test type (Steady/Stress/Spike)
+3. Based on test type, ask appropriate load profile questions
+4. Write load_profile with test_type and profile block to config
+5. Run ./preflight.sh in foreground; stop on non-zero
+6. Run: ./run_test.sh bcas-add-in-config.json <duration>
+7. Collect K8s metrics
+8. Generate report
 ```
 
 ### Scenario 3: With Config and Duration
@@ -575,13 +729,14 @@ User: /perf-execute bcas-add-in-config.json 300
 
 Actions:
 1. Find projects/bcas-add-in-config.json
-2. Ask load profile with duration pre-selected to 300s (users, spawn_rate, target_rps, account count still asked)
-3. Write load_profile to config
-4. Run ./preflight.sh in foreground; stop on non-zero
-5. Run: ./run_test.sh bcas-add-in-config.json 300
-6. Auto-collect K8s metrics (60 samples over 5 min)
-7. Generate unified report with performance + K8s metrics
-8. Open report automatically
+2. Ask test type (Steady/Stress/Spike)
+3. Based on test type, ask appropriate load profile questions
+4. Write load_profile with test_type and profile block to config
+5. Run ./preflight.sh in foreground; stop on non-zero
+6. Run: ./run_test.sh bcas-add-in-config.json <duration>
+7. Auto-collect K8s metrics (60 samples over 5 min)
+8. Generate unified report with performance + K8s metrics
+9. Open report automatically
 ```
 
 ### Scenario 4: Multiple Projects Available
@@ -597,9 +752,25 @@ Projects found:
 Actions:
 1. Use AskUserQuestion to show all 4 projects with descriptions
 2. User selects one (NOT all - never run multiple)
-3. Ask load profile (users, spawn_rate, duration, target_rps, account count)
-4. Write load_profile to config, run ./preflight.sh in foreground
-5. Run selected project only
+3. Ask test type (Steady/Stress/Spike)
+4. Based on test type, ask appropriate load profile questions
+5. Write load_profile with test_type and profile block to config, run ./preflight.sh in foreground
+6. Run selected project only
+```
+
+### Scenario 5: Switching Test Types
+```
+User: /perf-execute bcas-add-in-config.json
+
+Previous config has: load_profile.test_type = "stress" with stress_profile
+
+Actions:
+1. Present test type question: "Steady (current) / Stress / Spike"
+   (shows "Stress" as current, since the config has test_type: "stress")
+2. User selects: Spike
+3. Ask spike-specific questions (baseline_users, spike_users, spike_duration, baseline_duration, recovery tolerances if first time for spike)
+4. Write load_profile with test_type: "spike" and spike_profile; delete stress_profile to avoid confusion
+5. Run preflight and test
 ```
 
 ## Error Handling
