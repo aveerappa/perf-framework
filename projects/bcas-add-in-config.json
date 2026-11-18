@@ -6,13 +6,17 @@
   "credentials": {},
   "token_source": {
     "outlook_url": "https://outlook.cloud.microsoft/mail/",
-    "addin_name": "Barracuda Archiver"
+    "addin_name": "Barracuda Archiver",
+    "pinned_mailboxes": [
+      "administrator@missloane.onmicrosoft.com",
+      "administrator@earthbound2.onmicrosoft.com"
+    ]
   },
   "load_profile": {
-    "users": 100,
-    "spawn_rate": 50,
-    "duration": 300,
-    "target_rps": 500
+    "users": 500,
+    "spawn_rate": 100,
+    "duration": 900,
+    "target_rps": 1000
   },
   "endpoints": [
     {

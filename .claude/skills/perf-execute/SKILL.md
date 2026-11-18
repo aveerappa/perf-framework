@@ -29,7 +29,7 @@ Generate Locust test files from templates and execute load tests with real-time 
 1. **List Available Projects** from `projects/` directory
 2. **Show project details** (service name, base URL)
 3. **Ask user to select** which project to run
-4. **Ask for the full load profile** (users, spawn_rate, duration, target_rps) — ALWAYS, every run
+4. **Ask for the full load profile** (users, spawn_rate, duration, target_rps, account count) — ALWAYS, every run
 5. **Write the answers into the config** and run `./preflight.sh` in the FOREGROUND
 6. **DO NOT run all projects** - only run the selected one
 
@@ -60,10 +60,12 @@ Options:
 3. payments-api-config.json - Payments API
 ```
 
-Then ask for the **full load profile** in ONE AskUserQuestion call with four questions. Read the current values from the config first:
+Then ask for the **full load profile** in ONE AskUserQuestion call with five questions. Read the current values from the config first:
 
 ```bash
 jq -r '.load_profile | "\(.users) \(.spawn_rate) \(.duration) \(.target_rps)"' projects/<config>.json
+jq -r '.credentials.jwt_tokens | keys | length' projects/<config>.json
+jq -r '.token_source.max_accounts // empty' projects/<config>.json
 ```
 
 | Header | Question | First option | Alternatives |
@@ -72,8 +74,11 @@ jq -r '.load_profile | "\(.users) \(.spawn_rate) \(.duration) \(.target_rps)"' p
 | `Spawn rate` | Users spawned per second? | `<current> (current)` | 10 / 25 / 100 |
 | `Duration` | Test duration in seconds? | `<current>s (current)` | 60s / 300s / 600s |
 | `Target RPS` | Target requests per second? | `<current> (current)` | 100 / 250 / 1000 |
+| `Accounts` | How many accounts to use? | `All (N) (current)` — or `<max_accounts> (current)` if set | see below |
 
 Drop any alternative equal to the current value. `target_rps` is informational only — Locust does not consume it; it is recorded in the config and shown in the report.
+
+For `Accounts`, `N` is the live JWT token count read above. If `token_source.max_accounts` is unset, the first option is `All (N) (current)` and the alternatives are two smaller fixed numbers (e.g. `2` / `5`, dropping any that are ≥ N). If `max_accounts` is already set to some `M`, the first option is `M (current)` and the alternatives are `All (N)` plus one smaller fixed number. Whatever account count is picked, pinned mailboxes (`token_source.pinned_mailboxes`) are always included on top of the cap — that's handled by `select_accounts()` in `fetch_outlook_token.py`, not by anything in this doc.
 
 ### Step 3: Persist the Load Profile
 
@@ -83,6 +88,16 @@ Write the answers back so they become the next run's defaults:
 jq --argjson u "$USERS" --argjson s "$SPAWN" --argjson d "$DURATION" --argjson r "$TARGET_RPS" \
    '.load_profile = {users:$u, spawn_rate:$s, duration:$d, target_rps:$r}' \
    projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
+```
+
+Persist the account-count answer separately, into `token_source.max_accounts`. Choosing "All" removes the key entirely (so the default — use every account — applies cleanly); choosing a number sets it:
+
+```bash
+if [ "$ACCOUNTS" = "all" ]; then
+  jq 'del(.token_source.max_accounts)' projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
+else
+  jq --argjson a "$ACCOUNTS" '.token_source.max_accounts = $a' projects/<config>.json > /tmp/cfg.json && mv /tmp/cfg.json projects/<config>.json
+fi
 ```
 
 ### Step 4: AWS SSO Configuration
@@ -145,12 +160,13 @@ Which project would you like to test?"
 
 User: Select option 1 (bcas-add-in)
 
-Claude: Asks four questions — Users [100 (current) / 50 / 200 / 500],
+Claude: Asks five questions — Users [100 (current) / 50 / 200 / 500],
         Spawn rate [50 (current) / 10 / 25 / 100],
         Duration [900s (current) / 60s / 300s / 600s],
-        Target RPS [500 (current) / 100 / 250 / 1000]
+        Target RPS [500 (current) / 100 / 250 / 1000],
+        Accounts [All (10) (current) / 2 / 5]
 
-User: 100 users, 50/s, 300s, 500 rps
+User: 100 users, 50/s, 300s, 500 rps, all 10 accounts
 
 Claude: Writes load_profile into projects/bcas-add-in-config.json
 Claude: Runs ./preflight.sh projects/bcas-add-in-config.json   (foreground; browser may open for SSO)
@@ -504,8 +520,8 @@ Actions:
    - bcas-add-in-config.json - BCAS Add-in API
    - orders-api-config.json - Orders API
 4. User selects: bcas-add-in-config.json
-5. Ask load profile (users, spawn_rate, duration, target_rps) — current config values first
-6. User answers: 100 users, 50/s, 300s, 500 rps
+5. Ask load profile (users, spawn_rate, duration, target_rps, account count) — current config values first
+6. User answers: 100 users, 50/s, 300s, 500 rps, all accounts
 7. Write load_profile to projects/bcas-add-in-config.json
 8. Run ./preflight.sh projects/bcas-add-in-config.json in foreground; stop on non-zero
 9. Run: ./run_test.sh bcas-add-in-config.json 300
@@ -520,7 +536,7 @@ User: /perf-execute bcas-add-in-config.json
 
 Actions:
 1. Find config in projects/ folder
-2. Ask load profile (users, spawn_rate, duration, target_rps)
+2. Ask load profile (users, spawn_rate, duration, target_rps, account count)
 3. Write load_profile to config
 4. Run ./preflight.sh in foreground; stop on non-zero
 5. Run: ./run_test.sh bcas-add-in-config.json <duration>
@@ -534,7 +550,7 @@ User: /perf-execute bcas-add-in-config.json 300
 
 Actions:
 1. Find projects/bcas-add-in-config.json
-2. Ask load profile with duration pre-selected to 300s (users, spawn_rate, target_rps still asked)
+2. Ask load profile with duration pre-selected to 300s (users, spawn_rate, target_rps, account count still asked)
 3. Write load_profile to config
 4. Run ./preflight.sh in foreground; stop on non-zero
 5. Run: ./run_test.sh bcas-add-in-config.json 300
@@ -556,7 +572,7 @@ Projects found:
 Actions:
 1. Use AskUserQuestion to show all 4 projects with descriptions
 2. User selects one (NOT all - never run multiple)
-3. Ask load profile (users, spawn_rate, duration, target_rps)
+3. Ask load profile (users, spawn_rate, duration, target_rps, account count)
 4. Write load_profile to config, run ./preflight.sh in foreground
 5. Run selected project only
 ```
