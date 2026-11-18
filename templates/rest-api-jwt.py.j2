@@ -13,6 +13,116 @@ JWT_TOKENS = {{ jwt_tokens }}
 _token_cycle = itertools.cycle(JWT_TOKENS)
 _token_lock = threading.Lock()
 
+{% if test_type == "stress" %}
+from locust import LoadTestShape
+import time as _stage_time
+import json as _stage_json
+
+
+class StepStressShape(LoadTestShape):
+    start_users = {{ stress_profile.start_users }}
+    step_users = {{ stress_profile.step_users }}
+    step_duration = {{ stress_profile.step_duration }}
+    max_users = {{ stress_profile.max_users }}
+    degraded_error_rate = {{ stress_profile.degraded_error_rate }}
+    broken_error_rate = {{ stress_profile.broken_error_rate }}
+
+    def __init__(self):
+        super().__init__()
+        open('stage_log.jsonl', 'w').close()
+        self._last_step_index = -1
+        self._prev_requests = 0
+        self._prev_failures = 0
+        self._consecutive_broken_steps = 0
+
+    def _log_stage(self, stage, target_users):
+        with open('stage_log.jsonl', 'a') as f:
+            f.write(_stage_json.dumps({
+                "timestamp": _stage_time.time(),
+                "stage": stage,
+                "target_users": target_users,
+            }) + "\n")
+
+    def tick(self):
+        run_time = self.get_run_time()
+        step_index = int(run_time // self.step_duration)
+        target_users = min(self.start_users + step_index * self.step_users, self.max_users)
+        steps_to_max = -(-(self.max_users - self.start_users) // self.step_users)
+
+        if step_index != self._last_step_index:
+            if self._last_step_index >= 0:
+                cur_requests = self.runner.stats.total.num_requests
+                cur_failures = self.runner.stats.total.num_failures
+                step_requests = cur_requests - self._prev_requests
+                step_failures = cur_failures - self._prev_failures
+                step_fail_ratio = step_failures / max(1, step_requests)
+                if step_fail_ratio >= self.broken_error_rate:
+                    self._consecutive_broken_steps += 1
+                else:
+                    self._consecutive_broken_steps = 0
+                self._prev_requests = cur_requests
+                self._prev_failures = cur_failures
+                if self._consecutive_broken_steps >= 2:
+                    return None
+            self._last_step_index = step_index
+
+            if step_index > steps_to_max:
+                return None
+
+            self._log_stage(f"step_{step_index}", target_users)
+
+        return (target_users, self.step_users)
+{% endif %}
+{% if test_type == "spike" %}
+from locust import LoadTestShape
+import time as _stage_time
+import json as _stage_json
+
+
+class SpikeShape(LoadTestShape):
+    baseline_users = {{ spike_profile.baseline_users }}
+    spike_users = {{ spike_profile.spike_users }}
+    spike_duration = {{ spike_profile.spike_duration }}
+    baseline_duration = {{ spike_profile.baseline_duration }}
+
+    def __init__(self):
+        super().__init__()
+        open('stage_log.jsonl', 'w').close()
+        self._last_stage = None
+
+    def _log_stage(self, stage, target_users):
+        with open('stage_log.jsonl', 'a') as f:
+            f.write(_stage_json.dumps({
+                "timestamp": _stage_time.time(),
+                "stage": stage,
+                "target_users": target_users,
+            }) + "\n")
+
+    def tick(self):
+        run_time = self.get_run_time()
+        spike_start = self.baseline_duration
+        spike_end = self.baseline_duration + self.spike_duration
+        total_end = 2 * self.baseline_duration + self.spike_duration
+
+        if run_time >= total_end:
+            return None
+
+        fast_spawn_rate = max(self.spike_users, self.baseline_users) * 10
+
+        if run_time < spike_start:
+            stage, target_users = "baseline", self.baseline_users
+        elif run_time < spike_end:
+            stage, target_users = "spike", self.spike_users
+        else:
+            stage, target_users = "recovery", self.baseline_users
+
+        if stage != self._last_stage:
+            self._log_stage(stage, target_users)
+            self._last_stage = stage
+
+        return (target_users, fast_spawn_rate)
+{% endif %}
+
 {% if search_payload %}
 def _resolve_archive_target(search_json):
     """Pick a document id (and its attachment location, if any) from a /api/v1/search response."""

@@ -1,6 +1,33 @@
 import importlib.util
+import json
+import time
 from pathlib import Path
 from perf_framework.template_renderer import TemplateRenderer
+
+
+class _FakeTotal:
+    def __init__(self, num_requests=0, num_failures=0):
+        self.num_requests = num_requests
+        self.num_failures = num_failures
+
+
+class _FakeStats:
+    def __init__(self, total):
+        self.total = total
+
+
+class _FakeRunner:
+    def __init__(self, total):
+        self.stats = _FakeStats(total)
+
+
+_BASE_CONTEXT_NO_TYPE = {
+    "base_url": "https://api.example.com",
+    "jwt_tokens": ["tok1"],
+    "endpoints": [
+        {"name": "ep", "method": "GET", "path": "/api/v1/health", "payload": None},
+    ],
+}
 
 
 def _render_and_import(tmp_path, context):
@@ -168,3 +195,163 @@ def test_resolution_summary_counters_and_listener_present(tmp_path):
     assert "_print_resolution_summary" in code
     assert "Archive document resolution:" in code
     assert "from locust import events" in code
+
+
+def test_steady_or_absent_test_type_renders_no_shape_code(tmp_path):
+    _, code = _render_and_import(tmp_path, _BASE_CONTEXT_NO_TYPE)
+    assert "LoadTestShape" not in code
+    assert "stage_log.jsonl" not in code
+    context = dict(_BASE_CONTEXT_NO_TYPE)
+    context["test_type"] = "steady"
+    _, code2 = _render_and_import(tmp_path, context)
+    assert "LoadTestShape" not in code2
+
+
+def test_step_stress_shape_ramps_and_logs_stages(tmp_path, monkeypatch):
+    context = dict(_BASE_CONTEXT_NO_TYPE)
+    context["test_type"] = "stress"
+    context["stress_profile"] = {
+        "start_users": 10, "step_users": 10, "step_duration": 1,
+        "max_users": 1000, "degraded_error_rate": 0.05, "broken_error_rate": 0.5,
+    }
+    module, code = _render_and_import(tmp_path, context)
+    assert "class StepStressShape(LoadTestShape):" in code
+    monkeypatch.chdir(tmp_path)
+    shape = module.StepStressShape()
+    fake_time = {"t": 0.0}
+    shape.get_run_time = lambda: fake_time["t"]
+    shape.runner = _FakeRunner(_FakeTotal(0, 0))
+
+    assert shape.tick() == (10, 10)
+
+    fake_time["t"] = 1.0
+    shape.runner.stats.total.num_requests = 100
+    shape.runner.stats.total.num_failures = 0
+    assert shape.tick() == (20, 10)
+
+    fake_time["t"] = 2.0
+    shape.runner.stats.total.num_requests = 200
+    shape.runner.stats.total.num_failures = 80
+    assert shape.tick() == (30, 10)
+
+    log_lines = (tmp_path / "stage_log.jsonl").read_text().strip().splitlines()
+    assert len(log_lines) == 3
+    assert json.loads(log_lines[0])["target_users"] == 10
+    assert json.loads(log_lines[1])["target_users"] == 20
+    assert json.loads(log_lines[2])["target_users"] == 30
+
+
+def test_step_stress_shape_stops_after_two_consecutive_broken_steps(tmp_path, monkeypatch):
+    context = dict(_BASE_CONTEXT_NO_TYPE)
+    context["test_type"] = "stress"
+    context["stress_profile"] = {
+        "start_users": 10, "step_users": 10, "step_duration": 1,
+        "max_users": 1000, "degraded_error_rate": 0.05, "broken_error_rate": 0.5,
+    }
+    module, _ = _render_and_import(tmp_path, context)
+    monkeypatch.chdir(tmp_path)
+    shape = module.StepStressShape()
+    fake_time = {"t": 0.0}
+    shape.get_run_time = lambda: fake_time["t"]
+    shape.runner = _FakeRunner(_FakeTotal(0, 0))
+
+    assert shape.tick() == (10, 10)  # step 0
+
+    fake_time["t"] = 1.0
+    shape.runner.stats.total.num_requests = 100
+    shape.runner.stats.total.num_failures = 80  # step 0's ratio: 80/100 = 0.8 >= 0.5 -> 1 broken
+    assert shape.tick() == (20, 10)  # step 1 begins, test continues (only 1 consecutive so far)
+
+    fake_time["t"] = 2.0
+    shape.runner.stats.total.num_requests = 200
+    shape.runner.stats.total.num_failures = 160  # step 1's ratio: 80/100 = 0.8 >= 0.5 -> 2 consecutive
+    assert shape.tick() is None  # stops
+
+
+def test_step_stress_shape_uses_per_step_delta_not_cumulative_ratio(tmp_path, monkeypatch):
+    # Step 0 is badly broken (90% fail), but step 1 is completely healthy on
+    # its OWN new traffic (0 new failures out of 100 new requests). A correct
+    # implementation computes each step's ratio from the DELTA against the
+    # previous snapshot and must continue past step 1. A buggy implementation
+    # using the cumulative ratio since test start (900/1100 = 0.818, still
+    # "broken") would wrongly count step 1 as a second consecutive broken
+    # step and stop here instead.
+    context = dict(_BASE_CONTEXT_NO_TYPE)
+    context["test_type"] = "stress"
+    context["stress_profile"] = {
+        "start_users": 10, "step_users": 10, "step_duration": 1,
+        "max_users": 1000, "degraded_error_rate": 0.05, "broken_error_rate": 0.5,
+    }
+    module, _ = _render_and_import(tmp_path, context)
+    monkeypatch.chdir(tmp_path)
+    shape = module.StepStressShape()
+    fake_time = {"t": 0.0}
+    shape.get_run_time = lambda: fake_time["t"]
+    shape.runner = _FakeRunner(_FakeTotal(0, 0))
+
+    assert shape.tick() == (10, 10)  # step 0 begins
+
+    fake_time["t"] = 1.0
+    shape.runner.stats.total.num_requests = 1000
+    shape.runner.stats.total.num_failures = 900  # step 0: 900/1000 = 0.9, broken (1st consecutive)
+    assert shape.tick() == (20, 10)  # step 1 begins; test continues (only 1 so far)
+
+    fake_time["t"] = 2.0
+    shape.runner.stats.total.num_requests = 1100
+    shape.runner.stats.total.num_failures = 900  # step 1's OWN delta: 0/100 = 0.0, healthy
+    assert shape.tick() == (30, 10)  # must continue — step 1 reset the consecutive-broken counter
+
+
+def test_step_stress_shape_stops_normally_at_max_users(tmp_path, monkeypatch):
+    context = dict(_BASE_CONTEXT_NO_TYPE)
+    context["test_type"] = "stress"
+    context["stress_profile"] = {
+        "start_users": 10, "step_users": 10, "step_duration": 1,
+        "max_users": 20, "degraded_error_rate": 0.05, "broken_error_rate": 0.5,
+    }
+    module, _ = _render_and_import(tmp_path, context)
+    monkeypatch.chdir(tmp_path)
+    shape = module.StepStressShape()
+    fake_time = {"t": 0.0}
+    shape.get_run_time = lambda: fake_time["t"]
+    shape.runner = _FakeRunner(_FakeTotal(0, 0))
+
+    assert shape.tick() == (10, 10)   # step 0: 10 users
+    fake_time["t"] = 1.0
+    shape.runner.stats.total.num_requests = 100
+    shape.runner.stats.total.num_failures = 0
+    assert shape.tick() == (20, 10)   # step 1: 20 users (== max_users)
+    fake_time["t"] = 2.0
+    shape.runner.stats.total.num_requests = 200
+    shape.runner.stats.total.num_failures = 0
+    assert shape.tick() is None       # step 2 would exceed the steps-to-max buffer -> natural stop
+
+
+def test_spike_shape_three_phases_and_fast_transitions(tmp_path, monkeypatch):
+    context = dict(_BASE_CONTEXT_NO_TYPE)
+    context["test_type"] = "spike"
+    context["spike_profile"] = {
+        "baseline_users": 50, "spike_users": 500,
+        "spike_duration": 10, "baseline_duration": 20,
+    }
+    module, code = _render_and_import(tmp_path, context)
+    assert "class SpikeShape(LoadTestShape):" in code
+    monkeypatch.chdir(tmp_path)
+    shape = module.SpikeShape()
+    fake_time = {"t": 0.0}
+    shape.get_run_time = lambda: fake_time["t"]
+
+    fake_time["t"] = 5.0
+    assert shape.tick() == (50, 5000)    # baseline phase; fast spawn rate = max(500,50)*10
+
+    fake_time["t"] = 25.0
+    assert shape.tick() == (500, 5000)   # spike phase
+
+    fake_time["t"] = 45.0
+    assert shape.tick() == (50, 5000)    # recovery phase
+
+    fake_time["t"] = 50.0
+    assert shape.tick() is None          # total_end = 2*20+10 = 50
+
+    log_lines = (tmp_path / "stage_log.jsonl").read_text().strip().splitlines()
+    assert [json.loads(l)["stage"] for l in log_lines] == ["baseline", "spike", "recovery"]

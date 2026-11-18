@@ -125,13 +125,20 @@ search_endpoint = next(
 )
 search_payload = json.dumps(search_endpoint.get('payload')) if (has_dynamic_endpoint and search_endpoint) else None
 
+test_type = config.get('load_profile', {}).get('test_type', 'steady')
+stress_profile = config.get('load_profile', {}).get('stress_profile')
+spike_profile = config.get('load_profile', {}).get('spike_profile')
+
 jwt_tokens_list = list(config['credentials']['jwt_tokens'].values()) if config['credentials'].get('jwt_tokens') else [config['credentials'].get('jwt_token', '')]
 locustfile = template.render(
     base_url=config['base_url'],
     jwt_tokens=jwt_tokens_list,
     graph_token=config['credentials'].get('graph_token', ''),
     endpoints=endpoints_data,
-    search_payload=search_payload
+    search_payload=search_payload,
+    test_type=test_type,
+    stress_profile=stress_profile,
+    spike_profile=spike_profile
 )
 
 with open(run_dir / 'locustfile.py', 'w') as f:
@@ -162,10 +169,15 @@ echo ""
 echo "4️⃣  Running load test..."
 echo "=================================================================="
 cd "$RUN_DIR"
+TEST_TYPE=$(jq -r '.load_profile.test_type // "steady"' config.json)
+if [ "$TEST_TYPE" = "steady" ]; then
+    USERS_ARGS="--users $(jq -r '.load_profile.users' config.json) --spawn-rate $(jq -r '.load_profile.spawn_rate' config.json)"
+else
+    USERS_ARGS=""
+fi
 locust -f locustfile.py \
   --host "$(jq -r '.base_url' config.json)" \
-  --users "$(jq -r '.load_profile.users' config.json)" \
-  --spawn-rate "$(jq -r '.load_profile.spawn_rate' config.json)" \
+  $USERS_ARGS \
   --run-time "${DURATION}s" \
   --headless \
   --csv results/stats \
