@@ -232,6 +232,12 @@ def select_accounts(
     by a random sample, via rng.sample, drawn from the non-pinned
     mailboxes. The result never contains duplicates.
 
+    Note: the random portion is redrawn fresh on every call (there is no
+    persistence of which non-pinned accounts were previously selected),
+    so a capped run will usually need a fresh login for its non-pinned
+    accounts even if they had a valid cached token from a recent prior
+    run with a different random draw.
+
     Args:
         all_mailboxes: Every mailbox found in the credentials file
         max_accounts: Maximum number of accounts to use this run, or None
