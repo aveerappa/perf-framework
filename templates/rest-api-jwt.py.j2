@@ -185,15 +185,33 @@ class APIUser(HttpUser):
             )
             if resp.ok:
                 self.document_id, self.attachment_location = _resolve_archive_target(resp.json())
-            with _resolution_stats_lock:
-                if self.document_id:
-                    _resolution_stats["with_document"] += 1
-                    if self.attachment_location:
-                        _resolution_stats["with_attachment"] += 1
-                else:
-                    _resolution_stats["no_document"] += 1
         except Exception:
-            with _resolution_stats_lock:
+            pass
+        {% if attachment_search_payload %}
+        # Not every mailbox has attachments; this account simply skips the attachment task if none turn up.
+        if not self.attachment_location:
+            try:
+                resp = self.client.post(
+                    "/api/v1/search",
+                    headers=self.headers,
+                    json=json.loads('''{{ attachment_search_payload }}'''),
+                    name="/api/v1/search"
+                )
+                if resp.ok:
+                    att_document_id, att_location = _resolve_archive_target(resp.json())
+                    if att_location:
+                        self.document_id, self.attachment_location = att_document_id, att_location
+                    elif not self.document_id:
+                        self.document_id = att_document_id
+            except Exception:
+                pass
+        {% endif %}
+        with _resolution_stats_lock:
+            if self.document_id:
+                _resolution_stats["with_document"] += 1
+                if self.attachment_location:
+                    _resolution_stats["with_attachment"] += 1
+            else:
                 _resolution_stats["no_document"] += 1
         {% endif %}
 

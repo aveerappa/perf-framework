@@ -197,6 +197,18 @@ def test_resolution_summary_counters_and_listener_present(tmp_path):
     assert "from locust import events" in code
 
 
+def test_attachment_fallback_search_rendered_only_when_configured(tmp_path):
+    _, code_without = _render_and_import(tmp_path, _BASE_CONTEXT)
+    assert "if not self.attachment_location:" not in code_without
+
+    context = dict(_BASE_CONTEXT)
+    context["attachment_search_payload"] = '{"queryObject": {"data": [{"field": "attachment", "values": ["true"]}]}}'
+    _, code_with = _render_and_import(tmp_path, context)
+    assert "if not self.attachment_location:" in code_with
+    assert '"field": "attachment"' in code_with
+    assert code_with.count('name="/api/v1/search"') == 2
+
+
 def test_steady_or_absent_test_type_renders_no_shape_code(tmp_path):
     _, code = _render_and_import(tmp_path, _BASE_CONTEXT_NO_TYPE)
     assert "LoadTestShape" not in code

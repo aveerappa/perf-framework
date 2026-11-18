@@ -14,6 +14,7 @@ import json
 import requests
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 import argparse
 
 
@@ -241,13 +242,21 @@ class APIValidator:
             headers['Authorization'] = f"Bearer {self._representative_jwt_token(creds)}"
 
         failed_count = 0
+        skipped_count = 0
 
         for endpoint in endpoints[:sample_size]:
             path = endpoint['path']
             method = endpoint['method']
 
+            if endpoint.get('dynamic_document_id') or endpoint.get('dynamic_attachment'):
+                path = self._resolve_dynamic_path(endpoint, endpoints, base_url, headers)
+                if path is None:
+                    print(f"   - {method} {endpoint['path']} → skipped (no matching document for the representative account)")
+                    skipped_count += 1
+                    continue
+
             # Replace path params with test values
-            if '{' in path and 'path_params' in endpoint:
+            elif '{' in path and 'path_params' in endpoint:
                 for param, value in endpoint['path_params'].items():
                     path = path.replace(f'{{{param}}}', str(value))
 
@@ -296,16 +305,62 @@ class APIValidator:
                 self.issues.append(f"❌ {method} {path}: {e}")
                 failed_count += 1
 
+        tested_count = sample_size - skipped_count
         if failed_count == 0:
-            self.successes.append(f"✅ All {sample_size} sampled endpoints working")
-        elif failed_count < sample_size:
+            self.successes.append(f"✅ All {tested_count} sampled endpoints working")
+        elif failed_count < tested_count:
             self.warnings.append(
-                f"⚠️ {failed_count}/{sample_size} sampled endpoints failed"
+                f"⚠️ {failed_count}/{tested_count} sampled endpoints failed"
             )
         else:
             self.issues.append(
-                f"❌ All {sample_size} sampled endpoints failed - check config"
+                f"❌ All {tested_count} sampled endpoints failed - check config"
             )
+
+    @staticmethod
+    def _pick_archive_target(search_json, need_attachment):
+        """Return (document_id, storage_location) from a /api/v1/search response, mirroring the load test's own pick."""
+        first_document_id = None
+        for group in search_json.get('date_groups', []):
+            for doc in group.get('documents', []):
+                doc_id = doc.get('_id')
+                if not doc_id:
+                    continue
+                first_document_id = first_document_id or doc_id
+                fields = doc.get('fields', {})
+                if fields.get('has_attachment', [False])[0] and fields.get('storage_location'):
+                    return doc_id, fields['storage_location'][0]
+        return (None, None) if need_attachment else (first_document_id, None)
+
+    def _resolve_dynamic_path(self, endpoint, endpoints, base_url, headers):
+        """Build a real archive path for a dynamic endpoint, or None if this account has no suitable document."""
+        need_attachment = bool(endpoint.get('dynamic_attachment'))
+        search_endpoint = next(
+            (e for e in endpoints if e.get('method') == 'POST' and e.get('path') == '/api/v1/search'),
+            None
+        )
+        payloads = [search_endpoint.get('payload')] if search_endpoint else []
+        attachment_endpoint = next(
+            (e for e in endpoints if e.get('dynamic_attachment') and e.get('attachment_search_payload')),
+            None
+        )
+        if attachment_endpoint:
+            payloads.append(attachment_endpoint['attachment_search_payload'])
+
+        for payload in payloads:
+            try:
+                resp = requests.post(f"{base_url}/api/v1/search", json=payload, headers=headers, timeout=15)
+            except requests.RequestException:
+                continue
+            if not resp.ok:
+                continue
+            document_id, location = self._pick_archive_target(resp.json(), need_attachment)
+            if not document_id:
+                continue
+            if need_attachment:
+                return f"/api/v1/archive/documents/{document_id}/attachments/0?location={quote(location, safe='')}"
+            return f"/api/v1/archive/documents/{document_id}"
+        return None
 
     def check_configuration_values(self):
         """Validate configuration values."""

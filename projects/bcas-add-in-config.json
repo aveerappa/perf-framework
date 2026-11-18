@@ -62,7 +62,32 @@
       "weight": 10,
       "description": "Retrieve document attachment",
       "dynamic_document_id": true,
-      "dynamic_attachment": true
+      "dynamic_attachment": true,
+      "attachment_search_payload": {
+        "queryObject": {
+          "conjunction": [],
+          "data": [
+            {
+              "field": "attachment",
+              "operator": "=",
+              "object_type": "Email",
+              "values": [
+                "true"
+              ]
+            }
+          ]
+        },
+        "offset": 0,
+        "size": 10,
+        "sort": [
+          {
+            "delivery_date": "desc"
+          },
+          {
+            "uri": "asc"
+          }
+        ]
+      }
     },
     {
       "path": "/api/v1/search",

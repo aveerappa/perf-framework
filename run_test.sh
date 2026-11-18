@@ -124,6 +124,8 @@ search_endpoint = next(
     None
 )
 search_payload = json.dumps(search_endpoint.get('payload')) if (has_dynamic_endpoint and search_endpoint) else None
+attachment_endpoint = next((e for e in config['endpoints'] if e.get('dynamic_attachment') and e.get('attachment_search_payload')), None)
+attachment_search_payload = json.dumps(attachment_endpoint['attachment_search_payload']) if (search_payload and attachment_endpoint) else None
 
 test_type = config.get('load_profile', {}).get('test_type', 'steady')
 stress_profile = config.get('load_profile', {}).get('stress_profile')
@@ -136,6 +138,7 @@ locustfile = template.render(
     graph_token=config['credentials'].get('graph_token', ''),
     endpoints=endpoints_data,
     search_payload=search_payload,
+    attachment_search_payload=attachment_search_payload,
     test_type=test_type,
     stress_profile=stress_profile,
     spike_profile=spike_profile
