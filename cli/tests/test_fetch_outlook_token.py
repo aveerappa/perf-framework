@@ -626,3 +626,46 @@ def test_main_defaults_to_all_accounts_when_max_accounts_unset(tmp_path, monkeyp
 
     assert fot.main([str(cfg)]) == 0
     assert sorted(fetched) == ["a@x.com", "b@x.com"]
+
+
+def test_browser_fetch_retries_in_fresh_session_until_success(monkeypatch):
+    calls = []
+
+    def _once(mailbox, password, outlook_url, addin_name):
+        calls.append(mailbox)
+        if len(calls) < 2:
+            raise RuntimeError("add-in never produced a session")
+        return '{"token": "abc"}'
+
+    monkeypatch.setattr(fot, "_fetch_session_value_once", _once)
+    slept = []
+    result = fot.fetch_session_value_via_browser("a@x.com", "pw", "https://x", "Addin", sleep=slept.append)
+    assert result == '{"token": "abc"}'
+    assert len(calls) == 2
+    assert slept == [fot.BROWSER_RETRY_BACKOFF_SECONDS[0]]
+
+
+def test_browser_fetch_does_not_retry_rejected_credentials(monkeypatch):
+    calls = []
+
+    def _once(mailbox, password, outlook_url, addin_name):
+        calls.append(mailbox)
+        raise fot.CredentialsRejectedError("account or password is incorrect")
+
+    monkeypatch.setattr(fot, "_fetch_session_value_once", _once)
+    slept = []
+    with pytest.raises(fot.CredentialsRejectedError):
+        fot.fetch_session_value_via_browser("a@x.com", "pw", "https://x", "Addin", sleep=slept.append)
+    assert len(calls) == 1
+    assert slept == []
+
+
+def test_browser_fetch_gives_up_after_all_sessions_with_backoff(monkeypatch):
+    def _once(mailbox, password, outlook_url, addin_name):
+        raise RuntimeError("panel never loaded")
+
+    monkeypatch.setattr(fot, "_fetch_session_value_once", _once)
+    slept = []
+    with pytest.raises(RuntimeError, match="all 3 browser sessions failed; last error: panel never loaded"):
+        fot.fetch_session_value_via_browser("a@x.com", "pw", "https://x", "Addin", sleep=slept.append)
+    assert slept == list(fot.BROWSER_RETRY_BACKOFF_SECONDS)

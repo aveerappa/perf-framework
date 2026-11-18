@@ -446,33 +446,104 @@ def _sanitize_mailbox_for_filename(mailbox: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", mailbox)
 
 
-def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: str, addin_name: str) -> str:
+BROWSER_ATTEMPTS = 3
+BROWSER_RETRY_BACKOFF_SECONDS = (15, 30)
+ADDIN_POLL_SECONDS = 30
+# Each entry is one try at getting the add-in to produce a session within the same
+# browser session, escalating from a plain open to a full Outlook reload.
+ADDIN_RECOVERY_STEPS = (
+    ("open add-in on first message", 0, False),
+    ("re-open add-in (previous click may not have registered)", 0, False),
+    ("open add-in on second message", 1, False),
+    ("reload Outlook and open add-in", 0, True),
+)
+
+
+class CredentialsRejectedError(RuntimeError):
+    """Microsoft rejected the mailbox/password; retrying can't help and risks a lockout."""
+
+
+def fetch_session_value_via_browser(
+    mailbox: str,
+    password: str,
+    outlook_url: str,
+    addin_name: str,
+    attempts: int = BROWSER_ATTEMPTS,
+    sleep=time.sleep,
+) -> str:
     """
-    Headlessly log into Outlook on the web and read the add-in's session value.
+    Read the add-in's bcas_auth_session value, retrying in fresh browser sessions.
 
-    Drives a real Chromium browser via Playwright: navigates to outlook_url,
-    logs in with mailbox/password, dismisses the "Stay signed in?" prompt if
-    present, opens the first message, opens "More apps", clicks addin_name,
-    then polls that pane's frames (up to ~20s) for a localStorage key starting
-    with "bcas_auth_session:<mailbox>" and returns its raw string value.
-
-    Never prints or logs the password.
-
-    Args:
-        mailbox: The Outlook mailbox/email address to log in as
-        password: The account password (never logged)
-        outlook_url: URL of the Outlook web mail client to navigate to
-        addin_name: Display name of the add-in to open (e.g. "Barracuda Archiver")
-
-    Returns:
-        The raw string value of the bcas_auth_session:<mailbox> localStorage key
+    Each session already tries several in-page recoveries (see ADDIN_RECOVERY_STEPS);
+    if all of them fail, the browser is closed and the whole sign-in is repeated,
+    up to `attempts` times with BROWSER_RETRY_BACKOFF_SECONDS between sessions.
+    A rejected password is raised immediately without retrying.
 
     Raises:
-        RuntimeError: If any step of the login/add-in flow fails (login,
-            missing button/text, or the key never appearing), naming the step
-            that failed. A screenshot is saved to a per-mailbox path derived
-            from DEBUG_SCREENSHOT_PATH_TEMPLATE before raising, so concurrent
-            failures across accounts don't overwrite each other.
+        CredentialsRejectedError: Microsoft reported the password as incorrect.
+        RuntimeError: Every session failed; the message names the last failing step.
+    """
+    last_error: Optional[BaseException] = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return _fetch_session_value_once(mailbox, password, outlook_url, addin_name)
+        except CredentialsRejectedError:
+            raise
+        except RuntimeError as e:
+            last_error = e
+            if attempt < attempts:
+                sleep(BROWSER_RETRY_BACKOFF_SECONDS[min(attempt - 1, len(BROWSER_RETRY_BACKOFF_SECONDS) - 1)])
+    raise RuntimeError(f"all {attempts} browser sessions failed; last error: {last_error}") from last_error
+
+
+def _poll_session_key(page, session_key_prefix: str, seconds: int) -> Optional[str]:
+    for _ in range(seconds):
+        for frame in page.frames:
+            try:
+                keys = frame.evaluate(
+                    "(prefix) => Object.keys(window.localStorage).filter(k => k.startsWith(prefix))",
+                    session_key_prefix,
+                )
+                if keys:
+                    return frame.evaluate("k => window.localStorage.getItem(k)", keys[0])
+            except Exception:
+                continue
+        time.sleep(1)
+    return None
+
+
+def _open_addin_on_message(page, addin_name: str, message_index: int) -> None:
+    # Close any half-open Apps panel left over from a previous try.
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(1000)
+    messages = page.locator("[role='option']")
+    messages.first.wait_for(timeout=20000)
+    index = message_index if messages.count() > message_index else 0
+    messages.nth(index).click()
+    page.wait_for_timeout(2000)
+
+    more_apps = page.get_by_role("button", name=re.compile("more apps", re.I)).first
+    more_apps.wait_for(timeout=15000)
+    more_apps.click()
+    page.wait_for_timeout(2000)
+
+    addin = page.get_by_text(re.compile(re.escape(addin_name), re.I)).first
+    addin.wait_for(state="visible", timeout=15000)
+    addin.click()
+    page.wait_for_timeout(3000)
+    # If the Apps list is still showing the add-in entry, the click didn't open it.
+    if addin.is_visible():
+        addin.click()
+        page.wait_for_timeout(3000)
+
+
+def _fetch_session_value_once(mailbox: str, password: str, outlook_url: str, addin_name: str) -> str:
+    """
+    One headless Outlook-on-the-web session: sign in, open addin_name, and read the
+    bcas_auth_session:<mailbox> localStorage value from the add-in's frames.
+
+    Never prints or logs the password. On failure a screenshot is saved to a
+    per-mailbox path from DEBUG_SCREENSHOT_PATH_TEMPLATE before raising.
     """
     debug_screenshot_path = DEBUG_SCREENSHOT_PATH_TEMPLATE.format(
         mailbox=_sanitize_mailbox_for_filename(mailbox)
@@ -494,7 +565,7 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
                 pass
             raise RuntimeError(f"creating browser context: {e}") from e
 
-        def fail(step: str, cause: Optional[BaseException] = None) -> NoReturn:
+        def fail(step: str, cause: Optional[BaseException] = None, error_type=RuntimeError) -> NoReturn:
             try:
                 page.screenshot(path=debug_screenshot_path, full_page=True)
             except Exception:
@@ -504,8 +575,8 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
             except Exception:
                 pass
             if cause is not None:
-                raise RuntimeError(f"{step}: {cause}") from cause
-            raise RuntimeError(step)
+                raise error_type(f"{step}: {cause}") from cause
+            raise error_type(step)
 
         try:
             page.goto(outlook_url, wait_until="domcontentloaded")
@@ -528,6 +599,14 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
         except Exception as e:
             fail("entering password", e)
 
+        try:
+            rejected = page.get_by_text(re.compile("account or password is incorrect", re.I)).count() > 0
+        except Exception:
+            rejected = False
+        if rejected:
+            fail("signing in: Microsoft reports the account or password is incorrect",
+                 error_type=CredentialsRejectedError)
+
         # The "Stay signed in?" prompt is optional; its absence is not a failure.
         try:
             no_btn = page.get_by_role("button", name=re.compile("No", re.I))
@@ -543,54 +622,25 @@ def fetch_session_value_via_browser(mailbox: str, password: str, outlook_url: st
         except Exception as e:
             fail("waiting for inbox to load", e)
 
-        try:
-            msg = page.locator("[role='option']").first
-            msg.wait_for(timeout=20000)
-            msg.click()
-            page.wait_for_timeout(2000)
-        except Exception as e:
-            fail("clicking first message", e)
-
-        try:
-            more_apps = page.get_by_role("button", name=re.compile("more apps", re.I)).first
-            more_apps.wait_for(timeout=15000)
-            more_apps.click()
-            page.wait_for_timeout(2000)
-        except Exception as e:
-            fail("clicking 'More apps'", e)
-
-        try:
-            addin = page.get_by_text(re.compile(re.escape(addin_name), re.I)).first
-            addin.wait_for(timeout=15000)
-            addin.click()
-            page.wait_for_timeout(5000)
-        except Exception as e:
-            fail(f"clicking add-in '{addin_name}'", e)
-
         session_key_prefix = f"bcas_auth_session:{mailbox}"
-
-        try:
-            found = None
-            for _ in range(20):
-                for frame in page.frames:
-                    try:
-                        keys = frame.evaluate(
-                            "(prefix) => Object.keys(window.localStorage).filter(k => k.startsWith(prefix))",
-                            session_key_prefix,
-                        )
-                    except Exception:
-                        continue
-                    if keys:
-                        found = frame.evaluate("k => window.localStorage.getItem(k)", keys[0])
-                        break
-                if found is not None:
-                    break
-                time.sleep(1)
-        except Exception as e:
-            fail(f"polling frames for '{session_key_prefix}' localStorage key", e)
+        found = None
+        step_errors = []
+        for description, message_index, reload_first in ADDIN_RECOVERY_STEPS:
+            try:
+                if reload_first:
+                    page.reload(wait_until="domcontentloaded")
+                    page.wait_for_timeout(8000)
+                _open_addin_on_message(page, addin_name, message_index)
+            except Exception as e:
+                step_errors.append(f"{description}: {e}")
+                continue
+            found = _poll_session_key(page, session_key_prefix, ADDIN_POLL_SECONDS)
+            if found is not None:
+                break
+            step_errors.append(f"{description}: no '{session_key_prefix}' key after {ADDIN_POLL_SECONDS}s")
 
         if found is None:
-            fail(f"polling frames for '{session_key_prefix}' localStorage key (key not found after ~20s)")
+            fail("add-in never produced a session after all recovery steps -> " + " | ".join(step_errors))
 
         try:
             browser.close()
