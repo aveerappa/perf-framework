@@ -512,14 +512,39 @@ def _poll_session_key(page, session_key_prefix: str, seconds: int) -> Optional[s
     return None
 
 
+# Outlook doesn't activate add-ins on system notices like delivery failures, so these
+# can't be used to open the add-in.
+SYSTEM_MESSAGE_PATTERN = re.compile(
+    r"delivery has failed|undeliverable|delivery status notification|couldn't be delivered"
+    r"|^microsoft outlook$|^postmaster|^mail delivery",
+    re.I | re.M,
+)
+MESSAGES_TO_SCAN = 15
+
+
+def pick_message_index(message_texts: list[str], nth_usable: int) -> int:
+    """Index of the nth message that isn't a system notice, falling back to plain position."""
+    usable = [i for i, text in enumerate(message_texts) if not SYSTEM_MESSAGE_PATTERN.search(text or "")]
+    if len(usable) > nth_usable:
+        return usable[nth_usable]
+    if usable:
+        return usable[0]
+    return nth_usable if len(message_texts) > nth_usable else 0
+
+
 def _open_addin_on_message(page, addin_name: str, message_index: int) -> None:
     # Close any half-open Apps panel left over from a previous try.
     page.keyboard.press("Escape")
     page.wait_for_timeout(1000)
     messages = page.locator("[role='option']")
     messages.first.wait_for(timeout=20000)
-    index = message_index if messages.count() > message_index else 0
-    messages.nth(index).click()
+    texts = []
+    for i in range(min(messages.count(), MESSAGES_TO_SCAN)):
+        try:
+            texts.append(messages.nth(i).inner_text(timeout=2000))
+        except Exception:
+            texts.append("")
+    messages.nth(pick_message_index(texts, message_index)).click()
     page.wait_for_timeout(2000)
 
     more_apps = page.get_by_role("button", name=re.compile("more apps", re.I)).first

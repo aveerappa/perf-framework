@@ -669,3 +669,24 @@ def test_browser_fetch_gives_up_after_all_sessions_with_backoff(monkeypatch):
     with pytest.raises(RuntimeError, match="all 3 browser sessions failed; last error: panel never loaded"):
         fot.fetch_session_value_via_browser("a@x.com", "pw", "https://x", "Addin", sleep=slept.append)
     assert slept == list(fot.BROWSER_RETRY_BACKOFF_SECONDS)
+
+
+def test_pick_message_index_skips_delivery_failure_notices():
+    texts = [
+        "Microsoft Outlook\nFwd: [ALL-HANDS] Q4 Company Update\nDelivery has failed to these recipients or groups",
+        "Anita\nTest Email for avatar\ntest",
+        "Anita\n[Barracuda Archive] Test Email with attachment",
+    ]
+    assert fot.pick_message_index(texts, 0) == 1
+    assert fot.pick_message_index(texts, 1) == 2
+
+
+def test_pick_message_index_falls_back_when_only_system_messages():
+    texts = ["Microsoft Outlook\nUndeliverable: hello", "Microsoft Outlook\nUndeliverable: again"]
+    assert fot.pick_message_index(texts, 0) == 0
+    assert fot.pick_message_index(texts, 1) == 1
+
+
+def test_pick_message_index_does_not_skip_normal_mail_mentioning_outlook():
+    texts = ["Sarah Johnson\nMicrosoft Outlook tips for the team\nHere are some tips"]
+    assert fot.pick_message_index(texts, 0) == 0
