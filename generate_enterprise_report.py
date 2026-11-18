@@ -205,8 +205,8 @@ fig_distribution = go.Figure()
 
 # Add Min, Avg, Max, p95 bars
 fig_distribution.add_trace(go.Bar(
-    x=endpoint_stats['Short Name'],
-    y=endpoint_stats['Min Response Time'],
+    x=endpoint_stats['Short Name'].tolist(),
+    y=endpoint_stats['Min Response Time'].tolist(),
     name='Min',
     marker=dict(color=COLORS['success']),
     text=endpoint_stats['Min Response Time'].apply(lambda x: f'{x:.0f}'),
@@ -214,8 +214,8 @@ fig_distribution.add_trace(go.Bar(
 ))
 
 fig_distribution.add_trace(go.Bar(
-    x=endpoint_stats['Short Name'],
-    y=endpoint_stats['Average Response Time'],
+    x=endpoint_stats['Short Name'].tolist(),
+    y=endpoint_stats['Average Response Time'].tolist(),
     name='Avg',
     marker=dict(color=COLORS['primary']),
     text=endpoint_stats['Average Response Time'].apply(lambda x: f'{x:.0f}'),
@@ -223,8 +223,8 @@ fig_distribution.add_trace(go.Bar(
 ))
 
 fig_distribution.add_trace(go.Bar(
-    x=endpoint_stats['Short Name'],
-    y=endpoint_stats['95%'],
+    x=endpoint_stats['Short Name'].tolist(),
+    y=endpoint_stats['95%'].tolist(),
     name='p95',
     marker=dict(color=COLORS['warning']),
     text=endpoint_stats['95%'].apply(lambda x: f'{x:.0f}'),
@@ -232,8 +232,8 @@ fig_distribution.add_trace(go.Bar(
 ))
 
 fig_distribution.add_trace(go.Bar(
-    x=endpoint_stats['Short Name'],
-    y=endpoint_stats['Max Response Time'],
+    x=endpoint_stats['Short Name'].tolist(),
+    y=endpoint_stats['Max Response Time'].tolist(),
     name='Max',
     marker=dict(color=COLORS['danger']),
     text=endpoint_stats['Max Response Time'].apply(lambda x: f'{x:.0f}'),
@@ -834,11 +834,13 @@ test_type = config.get('load_profile', {}).get('test_type', 'steady')
 
 stress_findings = []
 spike_findings = []
+degraded_at = None
+broken_at = None
+spike_window = None
+recovered_at = None
 
 if test_type == 'stress' and stage_windows:
     profile = config['load_profile'].get('stress_profile', {})
-    degraded_at = None
-    broken_at = None
     for w in stage_windows:
         m = _window_metrics(w, history)
         if m['error_rate'] is None:
@@ -865,7 +867,6 @@ if test_type == 'spike' and stage_windows:
     spike_metrics = _window_metrics(spike_window, history) if spike_window else {'error_rate': None, 'p95': None}
     spike_findings.append(f"Baseline: error rate {(baseline_metrics['error_rate'] or 0)*100:.1f}%, p95 {baseline_metrics['p95']}ms")
     spike_findings.append(f"During spike ({profile.get('spike_users', '?')} users): error rate {(spike_metrics['error_rate'] or 0)*100:.1f}%, p95 {spike_metrics['p95']}ms")
-    recovered_at = None
     if recovery_window and baseline_metrics['error_rate'] is not None and baseline_metrics['p95'] is not None:
         recovery_rows = history[(history['Timestamp'] >= pd.to_datetime(recovery_window['start'], unit='s')) & (history['Name'] == 'Aggregated')].sort_values('Timestamp')
         consecutive = 0
@@ -889,19 +890,64 @@ if test_type == 'spike' and stage_windows:
 # Build the Load Pattern Timeline chart (stress/spike runs only)
 fig_load_pattern = None
 if stage_windows:
-    fig_load_pattern = make_subplots(specs=[[{"secondary_y": True}]])
+    fig_load_pattern = make_subplots(
+        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1, row_heights=[0.6, 0.4],
+        specs=[[{"secondary_y": True}], [{"secondary_y": False}]],
+        subplot_titles=("Response time vs. load", "Error rate (10s rolling)"),
+    )
     stage_times = [w['start'] for w in stage_windows] + [stage_windows[-1]['end']]
     stage_users = [w['target_users'] for w in stage_windows] + [stage_windows[-1]['target_users']]
     fig_load_pattern.add_trace(go.Scatter(
         x=pd.to_datetime(stage_times, unit='s'), y=stage_users,
-        mode='lines', line=dict(shape='hv', color=COLORS['neutral']), name='Target Users'
-    ), secondary_y=True)
+        mode='lines', line=dict(shape='hv', color=COLORS['neutral']), name='Simulated users'
+    ), row=1, col=1, secondary_y=True)
     agg_history = history[history['Name'] == 'Aggregated'].sort_values('Timestamp')
+    # Plain lists: plotly>=6 binary-encodes numpy arrays, which the plotly.js 2.27 CDN build can't decode.
     fig_load_pattern.add_trace(go.Scatter(
-        x=agg_history['Timestamp'], y=agg_history['95%'],
-        mode='lines', line=dict(color=COLORS['danger']), name='p95 (ms)'
-    ), secondary_y=False)
-    fig_load_pattern.update_layout(title='Load Pattern Timeline', plot_bgcolor=COLORS['card'])
+        x=agg_history['Timestamp'].tolist(), y=agg_history['95%'].tolist(),
+        mode='lines', line=dict(color=COLORS['primary']), name='p95 (ms)'
+    ), row=1, col=1, secondary_y=False)
+
+    # Per-second rates are noisy; a 10s rolling ratio keeps the threshold crossings readable.
+    rolling = agg_history[['Requests/s', 'Failures/s']].rolling(10, min_periods=1).sum()
+    error_pct = rolling['Failures/s'] / rolling['Requests/s'].where(rolling['Requests/s'] > 0) * 100
+    fig_load_pattern.add_trace(go.Scatter(
+        x=agg_history['Timestamp'].tolist(), y=error_pct.tolist(),
+        mode='lines', line=dict(color=COLORS['danger']), name='Error rate (%)'
+    ), row=2, col=1)
+
+    for w in stage_windows[1:]:
+        fig_load_pattern.add_vline(x=pd.to_datetime(w['start'], unit='s'),
+                                   line=dict(color=COLORS['border'], width=1, dash='dot'))
+
+    def _mark(ts, label, color, y):
+        x = pd.to_datetime(ts, unit='s')
+        fig_load_pattern.add_vline(x=x, line=dict(color=color, width=2, dash='dash'))
+        fig_load_pattern.add_annotation(x=x, y=y, yref='paper', text=label, showarrow=False,
+                                        xanchor='left', yanchor='top', bgcolor=COLORS['card'],
+                                        font=dict(color=color, size=12))
+
+    if test_type == 'stress':
+        stress_profile_cfg = config['load_profile'].get('stress_profile', {})
+        for rate, color in ((stress_profile_cfg.get('degraded_error_rate', 0.05), COLORS['warning']),
+                            (stress_profile_cfg.get('broken_error_rate', 0.50), COLORS['danger'])):
+            fig_load_pattern.add_hline(y=rate * 100, row=2, col=1, line=dict(color=color, width=1, dash='dash'))
+        if degraded_at:
+            _mark(degraded_at['start'], f" Degraded: {degraded_at['target_users']} users", COLORS['warning'], 0.99)
+        if broken_at:
+            _mark(broken_at['start'], f" Breaking point: {broken_at['target_users']} users", COLORS['danger'], 0.93)
+
+    if test_type == 'spike' and spike_window:
+        _mark(spike_window['start'], f" Spike: {spike_window['target_users']} users", COLORS['danger'], 0.99)
+        _mark(spike_window['end'], " Spike ends", COLORS['neutral'], 0.93)
+        if recovered_at is not None:
+            _mark(spike_window['end'] + recovered_at, f" Recovered (+{recovered_at:.0f}s)", COLORS['success'], 0.87)
+
+    fig_load_pattern.update_yaxes(title_text="p95 response time (ms)", row=1, col=1, secondary_y=False)
+    fig_load_pattern.update_yaxes(title_text="Simulated users", row=1, col=1, secondary_y=True)
+    fig_load_pattern.update_yaxes(title_text="Error rate (%)", range=[0, 100], row=2, col=1)
+    fig_load_pattern.update_xaxes(title_text="Time (UTC)", row=2, col=1)
+    fig_load_pattern.update_layout(title='Load Pattern Timeline', plot_bgcolor=COLORS['card'], height=700)
 
 # Generate recommendations
 recommendations = []
