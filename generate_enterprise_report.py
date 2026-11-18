@@ -920,11 +920,13 @@ if stage_windows:
         fig_load_pattern.add_vline(x=pd.to_datetime(w['start'], unit='s'),
                                    line=dict(color=COLORS['border'], width=1, dash='dot'))
 
-    def _mark(ts, label, color, y):
+    # Labels sit in empty regions of a panel ('y domain' = top panel, 'y3 domain' = error panel)
+    # and have no background box, so they never cover a data line.
+    def _mark(ts, label, color, yref, y, xanchor):
         x = pd.to_datetime(ts, unit='s')
         fig_load_pattern.add_vline(x=x, line=dict(color=color, width=2, dash='dash'))
-        fig_load_pattern.add_annotation(x=x, y=y, yref='paper', text=label, showarrow=False,
-                                        xanchor='left', yanchor='top', bgcolor=COLORS['card'],
+        fig_load_pattern.add_annotation(x=x, y=y, yref=yref, text=label, showarrow=False,
+                                        xanchor=xanchor, yanchor='middle',
                                         font=dict(color=color, size=12))
 
     if test_type == 'stress':
@@ -933,15 +935,15 @@ if stage_windows:
                             (stress_profile_cfg.get('broken_error_rate', 0.50), COLORS['danger'])):
             fig_load_pattern.add_hline(y=rate * 100, row=2, col=1, line=dict(color=color, width=1, dash='dash'))
         if degraded_at:
-            _mark(degraded_at['start'], f" Degraded: {degraded_at['target_users']} users", COLORS['warning'], 0.99)
+            _mark(degraded_at['start'], f"Degraded: {degraded_at['target_users']} users ", COLORS['warning'], 'y3 domain', 0.93, 'right')
         if broken_at:
-            _mark(broken_at['start'], f" Breaking point: {broken_at['target_users']} users", COLORS['danger'], 0.93)
+            _mark(broken_at['start'], f"Breaking point: {broken_at['target_users']} users ", COLORS['danger'], 'y3 domain', 0.80, 'right')
 
     if test_type == 'spike' and spike_window:
-        _mark(spike_window['start'], f" Spike: {spike_window['target_users']} users", COLORS['danger'], 0.99)
-        _mark(spike_window['end'], " Spike ends", COLORS['neutral'], 0.93)
+        _mark(spike_window['start'], f"Spike: {spike_window['target_users']} users ", COLORS['danger'], 'y domain', 0.55, 'right')
+        _mark(spike_window['end'], " Spike ends", COLORS['neutral'], 'y domain', 0.55, 'left')
         if recovered_at is not None:
-            _mark(spike_window['end'] + recovered_at, f" Recovered (+{recovered_at:.0f}s)", COLORS['success'], 0.87)
+            _mark(spike_window['end'] + recovered_at, f" Recovered (+{recovered_at:.0f}s)", COLORS['success'], 'y domain', 0.42, 'left')
 
     fig_load_pattern.update_yaxes(title_text="p95 response time (ms)", row=1, col=1, secondary_y=False)
     fig_load_pattern.update_yaxes(title_text="Simulated users", row=1, col=1, secondary_y=True)
