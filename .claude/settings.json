@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Edit(/**)",
+      "Bash(./preflight.sh *)",
+      "Bash(./run_test.sh *)",
+      "Bash(./monitor_progress.sh *)",
+      "Bash(python3 generate_enterprise_report.py *)",
+      "Bash(python3 fetch_outlook_token.py *)",
+      "Bash(python3 validate_config.py *)",
+      "Bash(jq *)",
+      "Bash(kubectl get *)"
+    ]
+  }
+}
