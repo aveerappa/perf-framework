@@ -8,8 +8,7 @@
     "outlook_url": "https://outlook.cloud.microsoft/mail/",
     "addin_name": "Barracuda Archiver",
     "pinned_mailboxes": [
-      "administrator@missloane.onmicrosoft.com",
-      "administrator@earthbound2.onmicrosoft.com"
+      "administrator@missloane.onmicrosoft.com"
     ]
   },
   "load_profile": {
