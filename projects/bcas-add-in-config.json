@@ -3,19 +3,25 @@
   "service_type": "rest-api",
   "auth_type": "jwt",
   "base_url": "https://bcas-add-in.qa-ue2.bcas.cudaops.com",
-  "credentials": {},
+  "credentials": {
+    "jwt_tokens": {
+      "administrator@missloane.onmicrosoft.com": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImJjYXMtYWRkaW4ta2V5LTEifQ.eyJzdWIiOiJhZG1pbmlzdHJhdG9yQG1pc3Nsb2FuZS5vbm1pY3Jvc29mdC5jb20iLCJuYW1lIjoiQXJsbyBNb3JhbiIsIm9pZCI6ImYyYTE2OTJiLWY3NTAtNDkwOS05MzkyLWJjYjJjYTk5Mzg1YyIsImFjY291bnRJZCI6MTAwMTU1MDAzNSwiZW50aXRsZW1lbnRzIjpbXSwiZ3JvdXBzIjpbXSwiaGFzTWVzc2FnZUFyY2hpdmluZyI6dHJ1ZSwiYXV0aFByb3ZpZGVyIjoibWljcm9zb2Z0IiwianRpIjoiMjFkNmJlNjctN2EyYy00YThlLTkwYmQtZTAwMDQ0NDNlYzc0IiwiaWF0IjoxNzk2MDE1MjUyLCJleHAiOjE3OTYwMTcwNTIsImF1ZCI6ImJjYXMtd2ViLWNvcmUtYXBpIiwiaXNzIjoiYmNhcy1hZGQtaW4ifQ.AfVXZAbAIWrFO2VkkoCr4531z5xTTzFgxZLOd2U1NvrleH6z7ziBCXOkg_ywUhZFLFomSFzWE0cESdFvQIjIaFZGDsYXJllsBq3L0tolFesKljbdq-pPM99lQXq0rt8U-vs4peWruJ7b-tY_pm04-e0m37gggEWmAyl5puY0c_Ci43px1O1aRdNWjelMaizW4qwh2SOigipYPSnN1R-n456AI4pun-J9qdFVAT01jqOzidaZPZJdyfJCQLJi8InF83UGtXx3ojhoyXT95EUmsgVKE7OOkveRw8txq6K9RlhyABGG75UxWLFMNxvVI0N2f6nXYKGgdXbP6WAo96jZpg"
+    }
+  },
   "token_source": {
     "outlook_url": "https://outlook.cloud.microsoft/mail/",
     "addin_name": "Barracuda Archiver",
     "pinned_mailboxes": [
       "administrator@missloane.onmicrosoft.com"
-    ]
+    ],
+    "max_accounts": 1
   },
   "load_profile": {
-    "users": 500,
-    "spawn_rate": 100,
-    "duration": 900,
-    "target_rps": 1000
+    "users": 50,
+    "spawn_rate": 10,
+    "duration": 60,
+    "target_rps": 10,
+    "test_type": "steady"
   },
   "endpoints": [
     {
@@ -171,7 +177,8 @@
   },
   "monitoring": {
     "prometheus_endpoint": "https://bcas-add-in.qa-ue2.bcas.cudaops.com/metrics",
-    "newrelic_enabled": true
+    "newrelic_enabled": true,
+    "newrelic_dashboard_guid": "NzY4MTk0fFZJWnxEQVNIQk9BUkR8ZGE6MTM1ODg5NzY"
   },
   "notes": [
     "JWT token expires at 1794669728 (30 min from issue)",

@@ -2,7 +2,8 @@
 
 # Pre-flight environment checks for performance tests
 # Usage: ./preflight.sh <config.json>
-# Exit codes: 0 all pass, 2 usage, 10 VPN, 13 JWT fetch, 11 AWS SSO, 12 kubectl, else validate_config.py's code
+# Exit codes: 0 all pass, 2 usage, 10 VPN, 13 JWT fetch, 11 AWS SSO, 12 kubectl,
+# 14 New Relic key/dashboard, else validate_config.py's code
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="$1"
@@ -51,9 +52,24 @@ check_vpn() {
 }
 
 check_jwt_fetch() {
-    local config_file="$1"
+    local config_file="$1" token_type
+    token_type=$(jq -r '.token_source.type // "outlook"' "$config_file" 2>/dev/null)
     echo ""
-    echo "2️⃣  Fetching/validating JWT token..."
+    echo "2️⃣  Fetching/validating auth token..."
+    if [ "$token_type" = "oauth2_client_credentials" ]; then
+        if ! python "$SCRIPT_DIR/fetch_wca_token.py" "$config_file"; then
+            echo "   ❌ Failed to fetch OAuth2 access token"
+            return 1
+        fi
+        return 0
+    fi
+    if [ "$token_type" = "wca_browser_login" ]; then
+        if ! python "$SCRIPT_DIR/fetch_wca_session.py" "$config_file"; then
+            echo "   ❌ Failed to fetch WCA session cookie"
+            return 1
+        fi
+        return 0
+    fi
     if ! python "$SCRIPT_DIR/fetch_outlook_token.py" "$config_file"; then
         echo "   ❌ Failed to fetch/validate JWT token"
         return 1
@@ -93,13 +109,48 @@ check_kubectl() {
     return 0
 }
 
+check_newrelic_key() {
+    local config_file="$1" enabled dashboard_guid
+    enabled=$(jq -r '.monitoring.newrelic_enabled // false' "$config_file" 2>/dev/null)
+    if [ "$enabled" != "true" ]; then
+        return 0
+    fi
+
+    echo ""
+    echo "5️⃣  Checking New Relic dashboard access..."
+
+    dashboard_guid=$(jq -r '.monitoring.newrelic_dashboard_guid // empty' "$config_file" 2>/dev/null)
+    if [ -z "$dashboard_guid" ]; then
+        echo "   ❌ monitoring.newrelic_dashboard_guid missing from $config_file"
+        return 1
+    fi
+    if [ -z "$NEW_RELIC_API_KEY" ]; then
+        echo "   ❌ NEW_RELIC_API_KEY is not set in the environment"
+        echo "   → export NEW_RELIC_API_KEY=... before running (never commit it)"
+        return 1
+    fi
+
+    python3 -c "
+import sys, os
+sys.path.insert(0, sys.argv[1])
+from newrelic_snapshot import get_dashboard_pages, NewRelicSnapshotError
+try:
+    pages = get_dashboard_pages(os.environ['NEW_RELIC_API_KEY'], sys.argv[2])
+    print(f'   ✅ Dashboard reachable ({len(pages)} page(s))')
+except NewRelicSnapshotError as e:
+    print(f'   ❌ {e}')
+    sys.exit(1)
+" "$SCRIPT_DIR" "$dashboard_guid"
+}
+
 check_vpn || exit 10
 check_jwt_fetch "$CONFIG_FILE" || exit 13
 check_aws_sso || exit 11
 check_kubectl "$NAMESPACE" || exit 12
+check_newrelic_key "$CONFIG_FILE" || exit 14
 
 echo ""
-echo "5️⃣  Validating configuration..."
+echo "6️⃣  Validating configuration..."
 python "$SCRIPT_DIR/validate_config.py" "$CONFIG_FILE"
 rc=$?
 if [ "$rc" -ne 0 ]; then

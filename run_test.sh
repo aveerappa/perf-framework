@@ -93,7 +93,9 @@ run_dir = Path('runs') / timestamp
 run_dir.mkdir(parents=True, exist_ok=True)
 (run_dir / 'results').mkdir(exist_ok=True)
 
-with open('templates/rest-api-jwt.py.j2') as f:
+service_type = config.get('service_type', 'rest-api')
+auth_type = config.get('auth_type', 'jwt')
+with open(f'templates/{service_type}-{auth_type}.py.j2') as f:
     template = Template(f.read())
 
 endpoints_data = []
@@ -106,7 +108,9 @@ for i, ep in enumerate(config['endpoints']):
         'requires_auth': ep.get('requires_auth', False),
         'requires_graph_token': ep.get('requires_graph_token', False),
         'dynamic_document_id': ep.get('dynamic_document_id', False),
+        'dynamic_document_download': ep.get('dynamic_document_download', False),
         'dynamic_attachment': ep.get('dynamic_attachment', False),
+        'is_search_endpoint': ep.get('is_search_endpoint', False),
     }
     if 'path_params' in ep and not ep_data['dynamic_document_id']:
         for param, value in ep['path_params'].items():
@@ -116,14 +120,15 @@ for i, ep in enumerate(config['endpoints']):
     endpoints_data.append(ep_data)
 
 has_dynamic_endpoint = any(
-    e.get('dynamic_document_id') or e.get('dynamic_attachment')
-    for e in config['endpoints']
+    e.get('dynamic_document_id') or e.get('dynamic_document_download') or e.get('dynamic_attachment')
+    for e in endpoints_data
 )
 search_endpoint = next(
-    (e for e in config['endpoints'] if e.get('method') == 'POST' and e.get('path') == '/api/v1/search'),
+    (e for e in endpoints_data if e.get('method') == 'POST' and (e.get('is_search_endpoint') or e.get('path') == '/api/v1/search')),
     None
 )
-search_payload = json.dumps(search_endpoint.get('payload')) if (has_dynamic_endpoint and search_endpoint) else None
+search_payload = search_endpoint.get('payload') if (has_dynamic_endpoint and search_endpoint) else None
+search_path = search_endpoint['path'] if (search_payload and search_endpoint) else None
 attachment_endpoint = next((e for e in config['endpoints'] if e.get('dynamic_attachment') and e.get('attachment_search_payload')), None)
 attachment_search_payload = json.dumps(attachment_endpoint['attachment_search_payload']) if (search_payload and attachment_endpoint) else None
 
@@ -131,18 +136,32 @@ test_type = config.get('load_profile', {}).get('test_type', 'steady')
 stress_profile = config.get('load_profile', {}).get('stress_profile')
 spike_profile = config.get('load_profile', {}).get('spike_profile')
 
-jwt_tokens_list = list(config['credentials']['jwt_tokens'].values()) if config['credentials'].get('jwt_tokens') else [config['credentials'].get('jwt_token', '')]
-locustfile = template.render(
+render_kwargs = dict(
     base_url=config['base_url'],
-    jwt_tokens=jwt_tokens_list,
-    graph_token=config['credentials'].get('graph_token', ''),
     endpoints=endpoints_data,
     search_payload=search_payload,
+    search_path=search_path,
     attachment_search_payload=attachment_search_payload,
     test_type=test_type,
     stress_profile=stress_profile,
-    spike_profile=spike_profile
+    spike_profile=spike_profile,
 )
+if auth_type == 'jwt':
+    render_kwargs['jwt_tokens'] = (
+        list(config['credentials']['jwt_tokens'].values())
+        if config['credentials'].get('jwt_tokens')
+        else [config['credentials'].get('jwt_token', '')]
+    )
+    render_kwargs['graph_token'] = config['credentials'].get('graph_token', '')
+elif auth_type == 'cookie':
+    render_kwargs['session_cookie'] = config['credentials'].get('session_cookie', '')
+    render_kwargs['cookie_name'] = config['credentials'].get('cookie_name', 'bcas-session')
+    render_kwargs['tenant_id'] = config.get('tenant_id', '')
+elif auth_type == 'oauth2':
+    render_kwargs['access_token'] = config['credentials'].get('access_token', '')
+    render_kwargs['tenant_id'] = config.get('tenant_id', '')
+
+locustfile = template.render(**render_kwargs)
 
 with open(run_dir / 'locustfile.py', 'w') as f:
     f.write(locustfile)
@@ -155,21 +174,9 @@ print(run_dir)
 
 echo "✅ Run directory: $RUN_DIR"
 
-# Start K8s metrics collection (multi-service)
-METRICS_FILE="$RUN_DIR/k8s_metrics.csv"
-
-echo ""
-echo "3️⃣  Starting K8s metrics collection (bcas-add-in + web-core-api)..."
-
-# Run multi-service monitor in background
-./monitor_multi_service.sh "$DURATION" "$METRICS_FILE" > "$RUN_DIR/k8s_monitor.log" 2>&1 &
-METRICS_PID=$!
-echo "✅ Metrics collection started (PID: $METRICS_PID)"
-echo "   Monitoring: bcas-add-in, web-core-api"
-
 # Run load test
 echo ""
-echo "4️⃣  Running load test..."
+echo "3️⃣  Running load test..."
 echo "=================================================================="
 cd "$RUN_DIR"
 TEST_TYPE=$(jq -r '.load_profile.test_type // "steady"' config.json)
@@ -189,41 +196,10 @@ locust -f locustfile.py \
 cd - > /dev/null
 echo "=================================================================="
 
-# Wait for metrics collection
-echo ""
-echo "5️⃣  Waiting for metrics collection..."
-wait $METRICS_PID
-echo "✅ Metrics collected"
-
-# Analyze metrics (multi-service summary)
-echo ""
-echo "6️⃣  K8s Metrics Summary:"
-for service in "bcas-add-in" "web-core-api"; do
-    echo ""
-    echo "   Service: $service"
-    awk -F',' -v svc="$service" '
-    $2 == svc && NR > 1 {
-        cpu_sum += $7;
-        mem_sum += $8;
-        cpu_max = ($7 > cpu_max) ? $7 : cpu_max;
-        mem_max = ($8 > mem_max) ? $8 : mem_max;
-        count++
-    }
-    END {
-        if (count > 0) {
-            printf "     Average CPU:  %.1f%%\n", cpu_sum/count
-            printf "     Peak CPU:     %.1f%%\n", cpu_max
-            printf "     Average Mem:  %.1f%%\n", mem_sum/count
-            printf "     Peak Mem:     %.1f%%\n", mem_max
-        }
-    }' "$METRICS_FILE"
-done
-
 # Generate reports
 echo ""
-echo "7️⃣  Generating reports..."
-python plot_k8s_metrics.py "$METRICS_FILE" "$RUN_DIR/k8s_metrics_chart.html" 2>&1 | grep -v "^$"
-python generate_enterprise_report.py "$RUN_DIR" 2>&1 | grep -E "✓|✅|🚦|🏭"
+echo "4️⃣  Generating reports..."
+python generate_enterprise_report.py "$RUN_DIR" 2>&1 | grep -E "✓|⚠|✅|🚦|🏭"
 
 echo ""
 echo "=================================================================="
@@ -231,7 +207,7 @@ echo "✅ Complete!"
 echo "=================================================================="
 echo ""
 echo "📊 Reports:"
-echo "   Performance: $RUN_DIR/PERFORMANCE_REPORT.html (includes K8s metrics)"
+echo "   Performance: $RUN_DIR/PERFORMANCE_REPORT.html (includes New Relic K8s metrics)"
 echo "   Locust:      $RUN_DIR/results/report.html"
 echo ""
 echo "🌐 Open main report:"

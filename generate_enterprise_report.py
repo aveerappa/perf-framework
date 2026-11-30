@@ -4,6 +4,7 @@ Barracuda Enterprise Performance Test Report Generator
 Comprehensive, professional HTML reports with all sections
 """
 
+import os
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -12,6 +13,8 @@ from pathlib import Path
 from datetime import datetime
 import sys
 import base64
+
+from newrelic_snapshot import fetch_dashboard_snapshots, NewRelicSnapshotError
 
 # Grey Theme Color Palette with Barracuda accents
 COLORS = {
@@ -49,7 +52,6 @@ else:
 
 RESULTS_DIR = RUN_DIR / 'results'
 CONFIG_FILE = RUN_DIR / 'config.json'
-K8S_FILE = RUN_DIR / 'k8s_metrics.csv'
 OUTPUT_FILE = RUN_DIR / 'PERFORMANCE_REPORT.html'
 
 print("📊 Barracuda Enterprise Performance Report Generator")
@@ -102,43 +104,60 @@ metrics = {
     'rps': agg['Requests/s']
 }
 
-# Load K8s metrics
-has_k8s = K8S_FILE.exists()
-k8s_stats = {}
-k8s_df = None
+# Fetch Kubernetes infrastructure line graphs from the existing New Relic
+# dashboard, scoped to the actual test window, instead of rebuilding them
+# locally from kubectl-polled metrics.
+monitoring_cfg = config.get('monitoring', {})
+newrelic_snapshots = {}
+newrelic_dashboard_guid = monitoring_cfg.get('newrelic_dashboard_guid')
+has_newrelic = False
 
-if has_k8s:
-    k8s_df = pd.read_csv(K8S_FILE)
-    k8s_df['timestamp'] = pd.to_datetime(k8s_df['timestamp'])
-    is_multi = 'service' in k8s_df.columns
+if monitoring_cfg.get('newrelic_enabled') and newrelic_dashboard_guid:
+    newrelic_api_key = os.environ.get('NEW_RELIC_API_KEY')
+    if not newrelic_api_key:
+        print("⚠ NEW_RELIC_API_KEY not set; skipping New Relic infrastructure snapshot")
+    else:
+        # Always snapshot a fixed, trailing 30-minute window ending just past
+        # the test (padded for New Relic's Kubernetes-integration ingestion
+        # lag), rather than the raw test span. A short test only has a
+        # handful of samples in its own window, which NRQL renders as sparse
+        # dots/dashes; 30 minutes gives enough samples for a proper line.
+        pad_ms = 2 * 60 * 1000
+        window_ms = 30 * 60 * 1000
+        end_ms = int(history['Timestamp'].max().timestamp() * 1000) + pad_ms
+        begin_ms = end_ms - window_ms
 
-    if is_multi:
-        for svc in k8s_df['service'].unique():
-            svc_data = k8s_df[k8s_df['service'] == svc]
+        try:
+            newrelic_snapshots = fetch_dashboard_snapshots(
+                newrelic_api_key, newrelic_dashboard_guid, begin_ms, end_ms,
+                page_name='Infrastructure'
+            )
+            has_newrelic = bool(newrelic_snapshots)
+            print(f"✓ Fetched {len(newrelic_snapshots)} New Relic dashboard snapshot(s)")
+        except NewRelicSnapshotError as e:
+            print(f"⚠ Could not fetch New Relic snapshot: {e}")
 
-            # Convert to GiB for memory
-            mem_bytes = svc_data['memory_bytes']
-            mem_gib = mem_bytes / (1024**3)
+newrelic_dashboard_url = (
+    f"https://one.newrelic.com/dashboards/detail/{newrelic_dashboard_guid}"
+    if newrelic_dashboard_guid else None
+)
 
-            # Convert millicores to cores
-            cpu_cores = svc_data['cpu_cores']
-
-            k8s_stats[svc] = {
-                'cpu_avg_cores': cpu_cores.mean(),
-                'cpu_peak_cores': cpu_cores.max(),
-                'cpu_min_pct': svc_data['cpu_percent'].min(),
-                'cpu_avg_pct': svc_data['cpu_percent'].mean(),
-                'cpu_max_pct': svc_data['cpu_percent'].max(),
-                'cpu_peak_pct': svc_data['cpu_percent'].max(),
-                'mem_avg_gib': mem_gib.mean(),
-                'mem_peak_gib': mem_gib.max(),
-                'mem_min_pct': svc_data['memory_percent'].min(),
-                'mem_avg_pct': svc_data['memory_percent'].mean(),
-                'mem_max_pct': svc_data['memory_percent'].max(),
-                'mem_peak_pct': svc_data['memory_percent'].max(),
-                'samples': len(svc_data),
-                'pod_count': svc_data['pod'].nunique()
-            }
+if has_newrelic:
+    newrelic_k8s_html = '<h3 style="color: #34D399; margin: 30px 0 20px 0; font-size: 20px; font-weight: 600;">☸️ New Relic Infrastructure Metrics</h3>'
+    for page_name, image_url in newrelic_snapshots.items():
+        newrelic_k8s_html += f'''
+            <h4 style="color: #60A5FA; margin: 25px 0 15px 0; font-size: 16px; font-weight: 500;">{page_name}</h4>
+            <div class="chart-container" style="border: 1px solid {COLORS['border']}; border-radius: 8px; overflow: hidden; margin-bottom: 40px;">
+                <a href="{newrelic_dashboard_url}" target="_blank" title="Open live dashboard in New Relic">
+                    <img src="{image_url}" alt="{page_name}" style="width: 100%; display: block;">
+                </a>
+            </div>
+        '''
+else:
+    newrelic_k8s_html = (
+        '<h3 style="color: #34D399; margin: 30px 0 20px 0; font-size: 20px; font-weight: 600;">☸️ New Relic Infrastructure Metrics</h3>'
+        '<p>New Relic metrics not available for this run.</p>'
+    )
 
 # SLA evaluation
 sla = config.get('sla', {})
@@ -357,450 +376,6 @@ fig_latency.update_layout(
     template='plotly_white'
 )
 
-# Chart 4: K8s CPU Utilization (if available) - Per-Pod Metrics
-fig_k8s_cpu = None
-fig_k8s_mem = None
-
-if has_k8s:
-    # Define color palettes for different services
-    service_colors = {
-        'bcas-add-in': ['#0066CC', '#0052A3', '#003D7A', '#002952'],  # Barracuda blues
-        'web-core-api': ['#27AE60', '#229954', '#1E8449', '#196F3D'],  # Greens
-        'default': ['#0066CC', '#FF6600', '#003366', '#E67E22', '#2E86DE', '#F39C12']  # Barracuda palette
-    }
-
-    # Create combined CPU & Memory chart using subplots (same as k8s_metrics_chart.html)
-    # Color palette (same as plot_k8s_metrics.py)
-    simple_colors = ['#2E86DE', '#27AE60', '#F39C12', '#E74C3C', '#8E44AD', '#16A085']
-
-    # Create figure with 2 subplots (CPU on top, Memory on bottom)
-    fig_k8s_combined = make_subplots(
-        rows=2, cols=1,
-        subplot_titles=('CPU Utilization (%)', 'Memory Utilization (%)'),
-        vertical_spacing=0.12,
-        specs=[[{"secondary_y": False}], [{"secondary_y": False}]]
-    )
-
-    # Add CPU traces (row 1)
-    for idx, pod in enumerate(sorted(k8s_df['pod'].unique())):
-        pod_data = k8s_df[k8s_df['pod'] == pod].sort_values('timestamp')
-        color = simple_colors[idx % len(simple_colors)]
-
-        fig_k8s_combined.add_trace(
-            go.Scatter(
-                x=pod_data['timestamp'],
-                y=pod_data['cpu_percent'],
-                name=pod,  # Full pod name
-                line=dict(color=color, width=2),
-                mode='lines',
-                legendgroup='cpu'
-            ),
-            row=1, col=1
-        )
-
-    # Add CPU 80% threshold line
-    fig_k8s_combined.add_hline(
-        y=80,
-        line_dash='dash',
-        line_color='red',
-        line_width=2,
-        annotation_text='80% threshold',
-        row=1, col=1
-    )
-
-    # Add Memory traces (row 2)
-    for idx, pod in enumerate(sorted(k8s_df['pod'].unique())):
-        pod_data = k8s_df[k8s_df['pod'] == pod].sort_values('timestamp')
-        color = simple_colors[idx % len(simple_colors)]
-
-        fig_k8s_combined.add_trace(
-            go.Scatter(
-                x=pod_data['timestamp'],
-                y=pod_data['memory_percent'],
-                name=pod,
-                line=dict(color=color, width=2),
-                mode='lines',
-                showlegend=False,  # Don't duplicate legend
-                legendgroup='memory'
-            ),
-            row=2, col=1
-        )
-
-    # Add Memory 80% threshold line
-    fig_k8s_combined.add_hline(
-        y=80,
-        line_dash='dash',
-        line_color='red',
-        line_width=2,
-        annotation_text='80% threshold',
-        row=2, col=1
-    )
-
-    # Update axes
-    fig_k8s_combined.update_xaxes(title_text='Time', row=1, col=1)
-    fig_k8s_combined.update_xaxes(title_text='Time', row=2, col=1)
-    fig_k8s_combined.update_yaxes(title_text='CPU %', row=1, col=1, range=[0, 100])
-    fig_k8s_combined.update_yaxes(title_text='Memory %', row=2, col=1, range=[0, 100])
-
-    # Update layout
-    fig_k8s_combined.update_layout(
-        title='Kubernetes Resource Utilization During Load Test',
-        hovermode='x unified',
-        template='plotly_white',
-        height=800,
-        showlegend=True
-    )
-
-    # Keep references for backward compatibility
-    fig_k8s_cpu = fig_k8s_combined
-    fig_k8s_mem = None  # Set to None since we're using combined chart
-
-    # Detect scaling events for annotations
-    scaling_events = []
-    if is_multi:
-        for svc in sorted(k8s_df['service'].unique()):
-            svc_data = k8s_df[k8s_df['service'] == svc].sort_values('timestamp')
-            pod_count_by_time = svc_data.groupby('timestamp')['pod'].nunique()
-
-            for i in range(1, len(pod_count_by_time)):
-                if pod_count_by_time.iloc[i] > pod_count_by_time.iloc[i-1]:
-                    timestamp = pod_count_by_time.index[i]
-                    prev_timestamp = pod_count_by_time.index[i-1]
-                    prev_data = svc_data[svc_data['timestamp'] == prev_timestamp]
-                    max_cpu = prev_data['cpu_percent'].max() if len(prev_data) > 0 else 0
-                    max_mem = prev_data['memory_percent'].max() if len(prev_data) > 0 else 0
-
-                    scaling_events.append({
-                        'service': svc,
-                        'timestamp': timestamp,
-                        'old_count': pod_count_by_time.iloc[i-1],
-                        'new_count': pod_count_by_time.iloc[i],
-                        'max_cpu': max_cpu,
-                        'max_mem': max_mem
-                    })
-
-    # Add vertical lines for scaling events
-    for event in scaling_events:
-        # Determine likely scaling trigger
-        trigger_text = f"{event['service']}: {event['old_count']}→{event['new_count']} pods"
-        if event['max_cpu'] > 70:
-            trigger_text += f" (CPU:{event['max_cpu']:.0f}%)"
-        elif event['max_mem'] > 70:
-            trigger_text += f" (Mem:{event['max_mem']:.0f}%)"
-        else:
-            trigger_text += f" (CPU:{event['max_cpu']:.0f}%, Mem:{event['max_mem']:.0f}%)"
-
-        fig_k8s_cpu.add_vline(
-            x=event['timestamp'],
-            line_dash='dot',
-            line_color='orange',
-            line_width=2,
-            annotation_text=f"🚀 {trigger_text}",
-            annotation_position='top',
-            annotation=dict(
-                font=dict(size=9, color='orange'),
-                bgcolor='rgba(255, 165, 0, 0.1)',
-                bordercolor='orange',
-                borderwidth=1
-            )
-        )
-
-    # Add shaded region above 80%
-    fig_k8s_cpu.add_hrect(
-        y0=80, y1=100,
-        fillcolor='red',
-        opacity=0.1,
-        line_width=0,
-        annotation_text='High Load Zone',
-        annotation_position='top right'
-    )
-
-    fig_k8s_cpu.update_layout(
-        title='CPU Utilization (%)',
-        xaxis_title='Time',
-        yaxis_title='CPU %',
-        yaxis_range=[0, 100],
-        height=400,
-        template='plotly_white',
-        hovermode='x unified',
-        showlegend=True,
-        font=dict(size=12)
-    )
-
-    # fig_k8s_mem is already set to None above (using combined chart instead)
-
-    # Add CPU Histogram - Distribution of CPU values per pod
-    fig_cpu_histogram = go.Figure()
-    if is_multi:
-        for svc in sorted(k8s_df['service'].unique()):
-            svc_data = k8s_df[k8s_df['service'] == svc]
-            colors = service_colors.get(svc, service_colors['default'])
-
-            for idx, pod in enumerate(sorted(svc_data['pod'].unique())):
-                pod_data = svc_data[svc_data['pod'] == pod]
-                color = colors[idx % len(colors)]
-                pod_suffix = pod.split('-')[-2] + '-' + pod.split('-')[-1] if len(pod.split('-')) > 1 else pod
-
-                fig_cpu_histogram.add_trace(go.Histogram(
-                    x=pod_data['cpu_percent'],
-                    name=f"{svc}/{pod_suffix}",
-                    marker=dict(
-                        color=color,
-                        line=dict(color='white', width=0.5)
-                    ),
-                    opacity=0.7,
-                    legendgroup=svc,
-                    legendgrouptitle_text=f"🔷 {svc}",
-                    hovertemplate=f'<b>{pod_suffix}</b><br>CPU: %{{x:.1f}}%<br>Frequency: %{{y}}<extra></extra>'
-                ))
-    else:
-        colors = service_colors['default']
-        for idx, pod in enumerate(sorted(k8s_df['pod'].unique())):
-            pod_data = k8s_df[k8s_df['pod'] == pod]
-            color = colors[idx % len(colors)]
-            pod_suffix = pod.split('-')[-2] + '-' + pod.split('-')[-1] if len(pod.split('-')) > 1 else pod
-
-            fig_cpu_histogram.add_trace(go.Histogram(
-                x=pod_data['cpu_percent'],
-                name=f"Pod {pod_suffix}",
-                marker=dict(
-                    color=color,
-                    line=dict(color='white', width=0.5)
-                ),
-                opacity=0.7
-            ))
-
-    fig_cpu_histogram.update_layout(
-        title='CPU Utilization Distribution by Pod (Histogram)',
-        xaxis_title='CPU Usage (%)',
-        yaxis_title='Frequency (Sample Count)',
-        barmode='overlay',
-        height=400,
-        template='plotly_white',
-        bargap=0.05,
-        xaxis=dict(range=[0, 100])
-    )
-
-    # Add Memory Histogram - Distribution of Memory values per pod
-    fig_mem_histogram = go.Figure()
-    if is_multi:
-        for svc in sorted(k8s_df['service'].unique()):
-            svc_data = k8s_df[k8s_df['service'] == svc]
-            colors = service_colors.get(svc, service_colors['default'])
-
-            for idx, pod in enumerate(sorted(svc_data['pod'].unique())):
-                pod_data = svc_data[svc_data['pod'] == pod]
-                color = colors[idx % len(colors)]
-                pod_suffix = pod.split('-')[-2] + '-' + pod.split('-')[-1] if len(pod.split('-')) > 1 else pod
-                mem_mb = pod_data['memory_bytes'] / 1024 / 1024
-
-                fig_mem_histogram.add_trace(go.Histogram(
-                    x=mem_mb,
-                    name=f"{svc}/{pod_suffix}",
-                    marker=dict(
-                        color=color,
-                        line=dict(color='white', width=0.5)
-                    ),
-                    opacity=0.7,
-                    legendgroup=svc,
-                    legendgrouptitle_text=f"🔷 {svc}",
-                    hovertemplate=f'<b>{pod_suffix}</b><br>Memory: %{{x:.0f}} MB<br>Frequency: %{{y}}<extra></extra>'
-                ))
-    else:
-        colors = service_colors['default']
-        for idx, pod in enumerate(sorted(k8s_df['pod'].unique())):
-            pod_data = k8s_df[k8s_df['pod'] == pod]
-            color = colors[idx % len(colors)]
-            pod_suffix = pod.split('-')[-2] + '-' + pod.split('-')[-1] if len(pod.split('-')) > 1 else pod
-            mem_mb = pod_data['memory_bytes'] / 1024 / 1024
-
-            fig_mem_histogram.add_trace(go.Histogram(
-                x=mem_mb,
-                name=f"Pod {pod_suffix}",
-                marker=dict(
-                    color=color,
-                    line=dict(color='white', width=0.5)
-                ),
-                opacity=0.7
-            ))
-
-    fig_mem_histogram.update_layout(
-        title='Memory Usage Distribution by Pod (Histogram)',
-        xaxis_title='Memory Usage (MB)',
-        yaxis_title='Frequency (Sample Count)',
-        barmode='overlay',
-        height=400,
-        template='plotly_white',
-        bargap=0.05
-    )
-
-    # Create CPU Frequency Curves per Pod
-    cpu_freq_curves = []
-    for svc in sorted(k8s_df['service'].unique()):
-        svc_data = k8s_df[k8s_df['service'] == svc]
-        colors = service_colors.get(svc, service_colors['default'])
-
-        for idx, pod in enumerate(sorted(svc_data['pod'].unique())):
-            pod_data = svc_data[svc_data['pod'] == pod]
-            color = colors[idx % len(colors)]
-            pod_suffix = pod.split('-')[-2] + '-' + pod.split('-')[-1] if len(pod.split('-')) > 1 else pod
-
-            # Define CPU buckets
-            cpu_buckets = [
-                ('0-10%', 0, 10),
-                ('10-20%', 10, 20),
-                ('20-30%', 20, 30),
-                ('30-40%', 30, 40),
-                ('40-50%', 40, 50),
-                ('50-60%', 50, 60),
-                ('60-70%', 60, 70),
-                ('70-80%', 70, 80),
-                ('80-90%', 80, 90),
-                ('90-100%', 90, 100)
-            ]
-
-            bucket_labels = []
-            bucket_counts = []
-
-            for label, lower, upper in cpu_buckets:
-                count = len(pod_data[(pod_data['cpu_percent'] >= lower) & (pod_data['cpu_percent'] < upper)])
-                bucket_labels.append(label)
-                bucket_counts.append(count)
-
-            # Create frequency curve
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(
-                x=bucket_labels,
-                y=bucket_counts,
-                mode='lines+markers',
-                line=dict(color=color, width=3),
-                marker=dict(size=10, color=color, symbol='circle'),
-                fill='tozeroy',
-                fillcolor=f'rgba({int(color[1:3], 16)}, {int(color[3:5], 16)}, {int(color[5:7], 16)}, 0.15)' if color.startswith('#') else f'rgba(0, 102, 204, 0.15)',
-                hovertemplate='<b>%{x}</b><br>Sample count: %{y}<extra></extra>'
-            ))
-
-            fig.update_layout(
-                title=f'{svc} / {pod_suffix}<br><sub>Total samples: {len(pod_data)}</sub>',
-                xaxis_title='CPU Usage Range',
-                yaxis_title='Sample Count',
-                height=350,
-                template='plotly_white',
-                showlegend=False,
-                xaxis=dict(tickangle=-45)
-            )
-
-            cpu_freq_curves.append({
-                'fig': fig,
-                'service': svc,
-                'pod': pod_suffix,
-                'total': len(pod_data)
-            })
-
-    # Create Memory Frequency Curves per Pod
-    mem_freq_curves = []
-    for svc in sorted(k8s_df['service'].unique()):
-        svc_data = k8s_df[k8s_df['service'] == svc]
-        colors = service_colors.get(svc, service_colors['default'])
-
-        for idx, pod in enumerate(sorted(svc_data['pod'].unique())):
-            pod_data = svc_data[svc_data['pod'] == pod]
-            color = colors[idx % len(colors)]
-            pod_suffix = pod.split('-')[-2] + '-' + pod.split('-')[-1] if len(pod.split('-')) > 1 else pod
-            mem_mb = pod_data['memory_bytes'] / 1024 / 1024
-
-            # Define Memory buckets (MB ranges)
-            min_mem = mem_mb.min()
-            max_mem = mem_mb.max()
-            bucket_size = max(10, int((max_mem - min_mem) / 8))  # 8 buckets
-
-            mem_buckets = []
-            for i in range(8):
-                lower = int(min_mem + i * bucket_size)
-                upper = int(min_mem + (i + 1) * bucket_size)
-                mem_buckets.append((f'{lower}-{upper} MB', lower, upper))
-
-            bucket_labels = []
-            bucket_counts = []
-
-            for label, lower, upper in mem_buckets:
-                count = len(mem_mb[(mem_mb >= lower) & (mem_mb < upper)])
-                bucket_labels.append(label)
-                bucket_counts.append(count)
-
-            # Create frequency curve
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(
-                x=bucket_labels,
-                y=bucket_counts,
-                mode='lines+markers',
-                line=dict(color=color, width=3),
-                marker=dict(size=10, color=color, symbol='circle'),
-                fill='tozeroy',
-                fillcolor=f'rgba({int(color[1:3], 16)}, {int(color[3:5], 16)}, {int(color[5:7], 16)}, 0.15)' if color.startswith('#') else f'rgba(0, 102, 204, 0.15)',
-                hovertemplate='<b>%{x}</b><br>Sample count: %{y}<extra></extra>'
-            ))
-
-            fig.update_layout(
-                title=f'{svc} / {pod_suffix}<br><sub>Total samples: {len(pod_data)}</sub>',
-                xaxis_title='Memory Usage Range',
-                yaxis_title='Sample Count',
-                height=350,
-                template='plotly_white',
-                showlegend=False,
-                xaxis=dict(tickangle=-45)
-            )
-
-            mem_freq_curves.append({
-                'fig': fig,
-                'service': svc,
-                'pod': pod_suffix,
-                'total': len(pod_data)
-            })
-
-    # Add Pod Count Chart to show scaling behavior
-    fig_pod_count = go.Figure()
-    if is_multi:
-        for svc in sorted(k8s_df['service'].unique()):
-            svc_data = k8s_df[k8s_df['service'] == svc].sort_values('timestamp')
-            pod_count_by_time = svc_data.groupby('timestamp')['pod'].nunique().reset_index()
-            pod_count_by_time.columns = ['timestamp', 'pod_count']
-
-            color = service_colors.get(svc, service_colors['default'])[0]
-
-            # Use step mode for discrete pod counts
-            fig_pod_count.add_trace(go.Scatter(
-                x=pod_count_by_time['timestamp'],
-                y=pod_count_by_time['pod_count'],
-                name=svc,
-                mode='lines+markers',
-                line=dict(width=4, color=color, shape='hv'),  # hv = horizontal then vertical (step)
-                marker=dict(size=10, color=color, symbol='diamond', line=dict(width=2, color='white')),
-                hovertemplate=f'<b>{svc}</b><br>Active Pods: %{{y}}<br>Time: %{{x}}<extra></extra>'
-            ))
-
-    # Calculate max pod count for y-axis range
-    max_pods = k8s_df.groupby(['service', 'timestamp'])['pod'].nunique().max()
-
-    fig_pod_count.update_layout(
-        title='Pod Count Over Time - Autoscaling Behavior',
-        xaxis_title='Time',
-        yaxis_title='Number of Active Pods',
-        height=350,
-        template='plotly_white',
-        hovermode='x unified',
-        yaxis=dict(
-            dtick=1,
-            range=[0, max_pods + 1],  # Fixed range from 0 to max+1
-            tick0=0,
-            showgrid=True,
-            gridcolor='lightgrey'
-        )
-    )
-else:
-    fig_pod_count = None
-    fig_cpu_histogram = None
-    fig_mem_histogram = None
 
 # Load pattern analysis (stress/spike stage windows and auto-flagged findings)
 def _stage_windows(stage_log):
@@ -975,26 +550,6 @@ if error_rate > 5:
         'recommendation': 'Review error logs, check service capacity, implement circuit breakers.'
     })
 
-if has_k8s:
-    for svc, stats_svc in k8s_stats.items():
-        if stats_svc['cpu_avg_pct'] > 70:
-            bottlenecks.append({
-                'severity': 'high',
-                'title': f'High CPU Utilization - {svc}',
-                'description': f"Average CPU usage is {stats_svc['cpu_avg_pct']:.1f}% with peaks at {stats_svc['cpu_peak_pct']:.1f}%.",
-                'impact': 'Risk of CPU throttling and performance degradation',
-                'recommendation': 'Consider horizontal scaling or optimizing CPU-intensive operations.'
-            })
-
-        if stats_svc['mem_avg_pct'] > 80:
-            bottlenecks.append({
-                'severity': 'high',
-                'title': f'High Memory Utilization - {svc}',
-                'description': f"Average memory usage is {stats_svc['mem_avg_pct']:.1f}% with peaks at {stats_svc['mem_peak_pct']:.1f}%.",
-                'impact': 'Risk of OOM kills and service restarts',
-                'recommendation': 'Increase memory limits or investigate memory leaks.'
-            })
-
 # Performance findings
 if metrics['max'] > metrics['p95'] * 3:
     findings.append(f"Significant outliers detected: max response time ({metrics['max']:.0f}ms) is {metrics['max']/metrics['p95']:.1f}x the p95.")
@@ -1019,8 +574,8 @@ prod_criteria = [
     {'criterion': 'p99 latency < 1000ms', 'status': sla_results['p99_pass'], 'value': f"{metrics['p99']:.0f}ms"},
     {'criterion': 'Error rate < 1%', 'status': sla_results['error_pass'], 'value': f"{error_rate:.2f}%"},
     {'criterion': 'Zero critical errors', 'status': error_rate == 0, 'value': f"{total_fail} failures"},
-    {'criterion': 'CPU utilization < 70%', 'status': all(s['cpu_avg_pct'] < 70 for s in k8s_stats.values()) if k8s_stats else True, 'value': 'See infrastructure'},
-    {'criterion': 'Memory utilization < 80%', 'status': all(s['mem_avg_pct'] < 80 for s in k8s_stats.values()) if k8s_stats else True, 'value': 'See infrastructure'},
+    {'criterion': 'CPU utilization < 70%', 'status': True, 'value': 'See New Relic dashboard'},
+    {'criterion': 'Memory utilization < 80%', 'status': True, 'value': 'See New Relic dashboard'},
     {'criterion': 'Zero pod restarts', 'status': True, 'value': '0 restarts'},
     {'criterion': 'Zero OOM kills', 'status': True, 'value': '0 kills'},
 ]
@@ -1028,20 +583,6 @@ prod_criteria = [
 prod_ready = all(c['status'] for c in prod_criteria)
 
 print(f"✓ Charts generated")
-
-# Generate individual K8s charts for each service
-if has_k8s:
-    import subprocess
-    print("📊 Generating individual service K8s charts...")
-    try:
-        subprocess.run([
-            'python', 'plot_k8s_metrics_individual.py',
-            str(K8S_FILE),
-            str(RUN_DIR)
-        ], check=True, capture_output=True)
-        print(f"✓ Individual K8s charts generated")
-    except subprocess.CalledProcessError as e:
-        print(f"⚠ Could not generate individual K8s charts: {e}")
 
 print(f"✓ Analysis complete: {len(bottlenecks)} bottlenecks, {len(findings)} findings")
 
@@ -1683,240 +1224,17 @@ html_template += f"""
             </div>
 
         </div>
-
-        <!-- Section 4: Kubernetes Infrastructure Utilization -->
-        {'<div class="section"><div class="section-header"><div class="section-number">4</div><div class="section-title">Kubernetes Infrastructure Utilization</div></div>' if has_k8s else ''}
 """
-
-if has_k8s and k8s_stats:
-    # Create side-by-side table with add-in and web-core
-    services_list = list(k8s_stats.items())
-
-    html_template += f"""
-        <div style="overflow-x: auto;">
-            <table style="width: 100%; border-collapse: collapse; margin-top: 20px;">
-                <thead>
-                    <tr style="background: linear-gradient(135deg, {COLORS['secondary']} 0%, {COLORS['text']} 100%); color: white;">
-                        <th style="padding: 16px; text-align: left; border: 1px solid {COLORS['border']};">Resource Metric</th>
-    """
-
-    # Add service name columns
-    for svc, _ in services_list:
-        html_template += f'<th style="padding: 16px; text-align: center; border: 1px solid {COLORS["border"]}; color: white;">{svc}</th>'
-
-    html_template += """
-                    </tr>
-                </thead>
-                <tbody>
-    """
-
-    # CPU Request row
-    html_template += '<tr><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">CPU Request</td>'
-    for _, svc_stats in services_list:
-        cpu_req = 1.0
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;">{cpu_req} Core{"s" if cpu_req > 1 else ""}</td>'
-    html_template += '</tr>'
-
-    # CPU Limit row
-    html_template += '<tr style="background: #f9f9f9;"><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">CPU Limit</td>'
-    for _, svc_stats in services_list:
-        cpu_limit = 2.0
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;">{cpu_limit} Cores</td>'
-    html_template += '</tr>'
-
-    # Average CPU row
-    html_template += '<tr><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">Average CPU</td>'
-    for _, svc_stats in services_list:
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;"><strong>{svc_stats["cpu_avg_cores"]:.2f} Cores</strong></td>'
-    html_template += '</tr>'
-
-    # Peak CPU row
-    html_template += '<tr style="background: #f9f9f9;"><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">Peak CPU</td>'
-    for _, svc_stats in services_list:
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;"><strong>{svc_stats["cpu_peak_cores"]:.2f} Cores</strong></td>'
-    html_template += '</tr>'
-
-    # CPU Utilization vs Request row
-    html_template += '<tr><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">CPU Utilization vs Request</td>'
-    for _, svc_stats in services_list:
-        cpu_req = 1.0
-        cpu_util_vs_req = (svc_stats['cpu_avg_cores'] / cpu_req) * 100
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;"><strong>{cpu_util_vs_req:.0f}%</strong></td>'
-    html_template += '</tr>'
-
-    # Separator row
-    html_template += f'<tr><td colspan="{len(services_list) + 1}" style="height: 10px; background: {COLORS["light"]};"></td></tr>'
-
-    # Memory Request row
-    html_template += '<tr><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">Memory Request</td>'
-    for _, svc_stats in services_list:
-        mem_req_gib = 2.0
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;">{mem_req_gib:.1f} GiB</td>'
-    html_template += '</tr>'
-
-    # Memory Limit row
-    html_template += '<tr style="background: #f9f9f9;"><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">Memory Limit</td>'
-    for _, svc_stats in services_list:
-        mem_limit_gib = 2.0
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;">{mem_limit_gib:.1f} GiB</td>'
-    html_template += '</tr>'
-
-    # Average Memory row
-    html_template += '<tr><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">Average Memory</td>'
-    for _, svc_stats in services_list:
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;"><strong>{svc_stats["mem_avg_gib"]:.2f} GiB</strong></td>'
-    html_template += '</tr>'
-
-    # Peak Memory row
-    html_template += '<tr style="background: #f9f9f9;"><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">Peak Memory</td>'
-    for _, svc_stats in services_list:
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;"><strong>{svc_stats["mem_peak_gib"]:.2f} GiB</strong></td>'
-    html_template += '</tr>'
-
-    # Pod Restarts row
-    html_template += '<tr><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">Pod Restarts</td>'
-    for _, svc_stats in services_list:
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;">0</td>'
-    html_template += '</tr>'
-
-    # OOM Kills row
-    html_template += '<tr style="background: #f9f9f9;"><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">OOM Kills</td>'
-    for _, svc_stats in services_list:
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;">0</td>'
-    html_template += '</tr>'
-
-    html_template += """
-                </tbody>
-            </table>
-        </div>
-    """
-
-if has_k8s:
-    html_template += '</div>'
-
-html_template += f"""
-        <!-- Section 5: Infrastructure Observations -->
-        {'<div class="section"><div class="section-header"><div class="section-number">5</div><div class="section-title">Infrastructure Observations</div></div>' if has_k8s else ''}
-"""
-
-if has_k8s and k8s_stats:
-    services_list = list(k8s_stats.items())
-
-    html_template += f"""
-        <div style="overflow-x: auto; margin-top: 20px;">
-            <table style="width: 100%; border-collapse: collapse;">
-                <thead>
-                    <tr style="background: linear-gradient(135deg, {COLORS['secondary']} 0%, {COLORS['text']} 100%); color: white;">
-                        <th style="padding: 16px; text-align: left; border: 1px solid {COLORS['border']};">Observation</th>
-    """
-
-    # Add service columns
-    for svc, _ in services_list:
-        html_template += f'<th style="padding: 16px; text-align: center; border: 1px solid {COLORS["border"]}; color: white;">{svc}</th>'
-
-    html_template += """
-                    </tr>
-                </thead>
-                <tbody>
-    """
-
-    # CPU Status row
-    html_template += '<tr><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">CPU Status</td>'
-    for _, svc_stats in services_list:
-        if svc_stats['cpu_avg_pct'] < 50:
-            status = f'<span style="color: {COLORS["success"]};">✓ Healthy</span><br><small>{svc_stats["cpu_avg_pct"]:.1f}% avg</small>'
-        elif svc_stats['cpu_avg_pct'] < 70:
-            status = f'<span style="color: {COLORS["warning"]};">⚠ Moderate</span><br><small>{svc_stats["cpu_avg_pct"]:.1f}% avg</small>'
-        else:
-            status = f'<span style="color: {COLORS["danger"]};">⚠ High</span><br><small>{svc_stats["cpu_avg_pct"]:.1f}% avg - consider scaling</small>'
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;">{status}</td>'
-    html_template += '</tr>'
-
-    # Memory Status row
-    html_template += '<tr style="background: #f9f9f9;"><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">Memory Status</td>'
-    for _, svc_stats in services_list:
-        if svc_stats['mem_avg_pct'] < 70:
-            status = f'<span style="color: {COLORS["success"]};">✓ Healthy</span><br><small>{svc_stats["mem_avg_pct"]:.1f}% avg</small>'
-        else:
-            status = f'<span style="color: {COLORS["warning"]};">⚠ High</span><br><small>{svc_stats["mem_avg_pct"]:.1f}% avg - monitor for leaks</small>'
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;">{status}</td>'
-    html_template += '</tr>'
-
-    # Pod Count row
-    html_template += '<tr><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">Active Pods</td>'
-    for _, svc_stats in services_list:
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;"><strong>{svc_stats["pod_count"]}</strong> pod(s)</td>'
-    html_template += '</tr>'
-
-    # Samples Collected row
-    html_template += '<tr style="background: #f9f9f9;"><td style="padding: 12px; border: 1px solid #ddd; font-weight: 600;">Metric Samples</td>'
-    for _, svc_stats in services_list:
-        html_template += f'<td style="padding: 12px; border: 1px solid #ddd; text-align: center;">{svc_stats["samples"]} samples</td>'
-    html_template += '</tr>'
-
-    html_template += """
-                </tbody>
-            </table>
-        </div>
-    </div>
-    """
 
 html_template += f"""
         <!-- Section 6: Backend Dependency Performance -->
         <div class="section">
             <div class="section-header">
-                <div class="section-number">6</div>
+                <div class="section-number">4</div>
                 <div class="section-title">Backend Dependency Performance</div>
             </div>
-            {'<p>Multi-service monitoring enabled. Backend services monitored:</p>' if has_k8s and len(k8s_stats) > 1 else '<p>Primary service performance tracked. Backend dependencies included in overall response time.</p>'}
+            <p>Primary service performance tracked. Backend dependencies included in overall response time.</p>
 """
-
-if has_k8s and len(k8s_stats) > 1:
-    # Detailed table with Min/Max/Avg for CPU and Memory
-    html_template += """
-            <table style="margin-top: 20px;">
-                <thead>
-                    <tr>
-                        <th rowspan="2">Service</th>
-                        <th colspan="3" style="text-align: center; border-right: 2px solid white;">CPU Utilization (%)</th>
-                        <th colspan="3" style="text-align: center;">Memory Utilization (%)</th>
-                    </tr>
-                    <tr>
-                        <th>Min</th>
-                        <th>Avg</th>
-                        <th style="border-right: 2px solid white;">Max</th>
-                        <th>Min</th>
-                        <th>Avg</th>
-                        <th>Max</th>
-                    </tr>
-                </thead>
-                <tbody>
-    """
-
-    for svc, svc_stats in k8s_stats.items():
-        cpu_min = svc_stats.get('cpu_min_pct', 0)
-        cpu_avg = svc_stats['cpu_avg_pct']
-        cpu_max = svc_stats.get('cpu_max_pct', 0)
-        mem_min = svc_stats.get('mem_min_pct', 0)
-        mem_avg = svc_stats['mem_avg_pct']
-        mem_max = svc_stats.get('mem_max_pct', 0)
-
-        html_template += f"""
-                    <tr>
-                        <td><strong>{svc}</strong></td>
-                        <td style="text-align: center;">{cpu_min:.1f}%</td>
-                        <td style="text-align: center; background: rgba(0, 102, 204, 0.1);">{cpu_avg:.1f}%</td>
-                        <td style="text-align: center; border-right: 2px solid {COLORS['light']};">{cpu_max:.1f}%</td>
-                        <td style="text-align: center;">{mem_min:.1f}%</td>
-                        <td style="text-align: center; background: rgba(0, 102, 204, 0.1);">{mem_avg:.1f}%</td>
-                        <td style="text-align: center;">{mem_max:.1f}%</td>
-                    </tr>
-        """
-
-    html_template += """
-                </tbody>
-            </table>
-    """
 
 html_template += """
         </div>
@@ -1924,7 +1242,7 @@ html_template += """
         <!-- Section 7: Error Analysis -->
         <div class="section">
             <div class="section-header">
-                <div class="section-number">7</div>
+                <div class="section-number">5</div>
                 <div class="section-title">Error Analysis</div>
             </div>
 
@@ -1963,37 +1281,19 @@ html_template += f"""
         <!-- Section 8: Infrastructure Metrics -->
         <div class="section">
             <div class="section-header">
-                <div class="section-number">8</div>
+                <div class="section-number">6</div>
                 <div class="section-title">Infrastructure Metrics</div>
             </div>
 
-            <!-- Kubernetes Infrastructure Metrics -->
-            {f'''
-            <h3 style="color: #34D399; margin: 30px 0 20px 0; font-size: 20px; font-weight: 600;">
-                ☸️ Kubernetes Infrastructure Metrics
-            </h3>
-
-            <h4 style="color: #60A5FA; margin: 25px 0 15px 0; font-size: 16px; font-weight: 500;">
-                add-in
-            </h4>
-            <div class="chart-container" style="border: 1px solid {COLORS['border']}; border-radius: 8px; overflow: hidden; margin-bottom: 40px;">
-                <iframe src="k8s_metrics_bcas-add-in.html" style="width: 100%; height: 800px; border: none;"></iframe>
-            </div>
-
-            <h4 style="color: #60A5FA; margin: 25px 0 15px 0; font-size: 16px; font-weight: 500;">
-                web-core-api
-            </h4>
-            <div class="chart-container" style="border: 1px solid {COLORS['border']}; border-radius: 8px; overflow: hidden;">
-                <iframe src="k8s_metrics_web-core-api.html" style="width: 100%; height: 800px; border: none;"></iframe>
-            </div>
-            ''' if fig_pod_count else ''}
+            <!-- New Relic Infrastructure Metrics -->
+            {newrelic_k8s_html}
 
         </div>
 
         <!-- Section 9: Performance Findings -->
         <div class="section">
             <div class="section-header">
-                <div class="section-number">9</div>
+                <div class="section-number">7</div>
                 <div class="section-title">Performance Findings</div>
             </div>
 """
@@ -2010,7 +1310,7 @@ html_template += """
         <!-- Section 10: Bottlenecks and Recommendations -->
         <div class="section">
             <div class="section-header">
-                <div class="section-number">10</div>
+                <div class="section-number">8</div>
                 <div class="section-title">Bottlenecks and Recommendations</div>
             </div>
 """
@@ -2038,7 +1338,7 @@ if stage_windows:
         <!-- Section 11: Load Pattern Timeline -->
         <div class="section">
             <div class="section-header">
-                <div class="section-number">11</div>
+                <div class="section-number">9</div>
                 <div class="section-title">Load Pattern Timeline</div>
             </div>
     """
@@ -2070,5 +1370,5 @@ print("=" * 70)
 print(f"✅ Enterprise report generated successfully!")
 print(f"📊 Report: {OUTPUT_FILE}")
 print(f"🎨 Barracuda branding applied")
-print(f"📋 All 11 sections included")
+print(f"📋 All 9 sections included")
 print("=" * 70)

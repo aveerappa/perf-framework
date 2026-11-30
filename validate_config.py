@@ -64,6 +64,12 @@ class APIValidator:
             return
 
         if 'jwt_token' not in creds:
+            if 'session_cookie' in creds:
+                print("   Cookie-based auth configured; no JWT token to validate.")
+                return
+            if 'access_token' in creds:
+                print("   OAuth2 bearer token configured; no JWT token to validate.")
+                return
             self.warnings.append("No JWT token in config (may not be needed)")
             return
 
@@ -136,7 +142,8 @@ class APIValidator:
             '/api/health',
             '/api/v1/health',
             '/health',
-            '/healthz'
+            '/healthz',
+            '/api/ping'
         ]
 
         for path in health_paths:
@@ -179,6 +186,13 @@ class APIValidator:
         elif 'bearer_token' in creds:
             headers['Authorization'] = f"Bearer {creds['bearer_token']}"
             auth_type = "Bearer Token"
+        elif 'session_cookie' in creds:
+            cookie_name = creds.get('cookie_name', 'bcas-session')
+            headers['Cookie'] = f"{cookie_name}={creds['session_cookie']}"
+            auth_type = "Session Cookie"
+        elif 'access_token' in creds:
+            headers['Authorization'] = f"Bearer {creds['access_token']}"
+            auth_type = "OAuth2 Bearer Token"
         else:
             self.warnings.append("⚠️ Unknown credential type")
             return
@@ -240,6 +254,11 @@ class APIValidator:
         has_jwt_pool = isinstance(jwt_tokens, dict) and jwt_tokens
         if has_jwt_pool or 'jwt_token' in creds:
             headers['Authorization'] = f"Bearer {self._representative_jwt_token(creds)}"
+        elif 'session_cookie' in creds:
+            cookie_name = creds.get('cookie_name', 'bcas-session')
+            headers['Cookie'] = f"{cookie_name}={creds['session_cookie']}"
+        elif 'access_token' in creds:
+            headers['Authorization'] = f"Bearer {creds['access_token']}"
 
         failed_count = 0
         skipped_count = 0
@@ -248,7 +267,7 @@ class APIValidator:
             path = endpoint['path']
             method = endpoint['method']
 
-            if endpoint.get('dynamic_document_id') or endpoint.get('dynamic_attachment'):
+            if endpoint.get('dynamic_document_id') or endpoint.get('dynamic_document_download') or endpoint.get('dynamic_attachment'):
                 path = self._resolve_dynamic_path(endpoint, endpoints, base_url, headers)
                 if path is None:
                     print(f"   - {method} {endpoint['path']} → skipped (no matching document for the representative account)")
@@ -319,27 +338,54 @@ class APIValidator:
 
     @staticmethod
     def _pick_archive_target(search_json, need_attachment):
-        """Return (document_id, storage_location) from a /api/v1/search response, mirroring the load test's own pick."""
+        """Return (document_id, storage_location) from a search response, mirroring the load test's own pick.
+
+        Two response shapes are supported: bcas-add-in's /api/v1/search
+        (date_groups[]/documents[]) and WCA's /searches/run/search, confirmed
+        live on 2026-11-26 to be a flat {"data": [...]} array.
+        """
         first_document_id = None
-        for group in search_json.get('date_groups', []):
-            for doc in group.get('documents', []):
-                doc_id = doc.get('_id')
-                if not doc_id:
-                    continue
-                first_document_id = first_document_id or doc_id
-                fields = doc.get('fields', {})
-                if fields.get('has_attachment', [False])[0] and fields.get('storage_location'):
-                    return doc_id, fields['storage_location'][0]
+        if 'data' in search_json:
+            docs = search_json.get('data', [])
+        else:
+            docs = [
+                doc
+                for group in search_json.get('date_groups', [])
+                for doc in group.get('documents', [])
+            ]
+        for doc in docs:
+            doc_id = doc.get('_id')
+            if not doc_id:
+                continue
+            first_document_id = first_document_id or doc_id
+            fields = doc.get('fields', {})
+            if fields.get('has_attachment', [False])[0] and fields.get('storage_location'):
+                return doc_id, fields['storage_location'][0]
         return (None, None) if need_attachment else (first_document_id, None)
 
     def _resolve_dynamic_path(self, endpoint, endpoints, base_url, headers):
-        """Build a real archive path for a dynamic endpoint, or None if this account has no suitable document."""
+        """Build a real path for a dynamic endpoint, or None if this account has no suitable document.
+
+        Generalized to work for both bcas-add-in (flat /api/v1/search, path
+        placeholders like /api/archive/documents/{documentId}) and WCA
+        (tenant-scoped /{tenantId}/searches/run/search, path placeholders
+        like /api/{tenantId}/documents/{documentId}) by using the project's
+        own configured search endpoint and the target endpoint's own path
+        template instead of hardcoded literals.
+        """
         need_attachment = bool(endpoint.get('dynamic_attachment'))
         search_endpoint = next(
-            (e for e in endpoints if e.get('method') == 'POST' and e.get('path') == '/api/v1/search'),
+            (e for e in endpoints if e.get('method') == 'POST' and (e.get('is_search_endpoint') or e.get('path') == '/api/v1/search')),
             None
         )
-        payloads = [search_endpoint.get('payload')] if search_endpoint else []
+        if not search_endpoint:
+            return None
+
+        search_path = search_endpoint['path']
+        for param, value in search_endpoint.get('path_params', {}).items():
+            search_path = search_path.replace(f'{{{param}}}', str(value))
+
+        payloads = [search_endpoint.get('payload')]
         attachment_endpoint = next(
             (e for e in endpoints if e.get('dynamic_attachment') and e.get('attachment_search_payload')),
             None
@@ -347,9 +393,10 @@ class APIValidator:
         if attachment_endpoint:
             payloads.append(attachment_endpoint['attachment_search_payload'])
 
+        tenant_id = self.config.get('tenant_id', '')
         for payload in payloads:
             try:
-                resp = requests.post(f"{base_url}/api/v1/search", json=payload, headers=headers, timeout=15)
+                resp = requests.post(f"{base_url}{search_path}", json=payload, headers=headers, timeout=15)
             except requests.RequestException:
                 continue
             if not resp.ok:
@@ -357,9 +404,13 @@ class APIValidator:
             document_id, location = self._pick_archive_target(resp.json(), need_attachment)
             if not document_id:
                 continue
+            path = endpoint['path']
+            path = path.replace('{tenantId}', tenant_id)
+            path = path.replace('{documentId}', document_id)
+            path = path.replace('{attachmentIdx}', '0')
             if need_attachment:
-                return f"/api/v1/archive/documents/{document_id}/attachments/0?location={quote(location, safe='')}"
-            return f"/api/v1/archive/documents/{document_id}"
+                path = f"{path}?location={quote(location, safe='')}"
+            return path
         return None
 
     def check_configuration_values(self):
